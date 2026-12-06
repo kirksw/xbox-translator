@@ -890,13 +890,19 @@ pub(crate) fn drain_submit_line() {
 /// Removes any `Held::Signal` or `Held::Wait` referencing `fence` from waiting
 /// queues when `fence` is being destroyed (called after `settle_for_fence()`).
 pub(crate) fn forget_fence(fence: usize) {
-    let _guard = releasing(Releaser::Fence);
-    let queues = lock(&WAITING).clone();
-    for q in queues {
-        // SAFETY: `RELEASING` is held, so every queue in `WAITING` is live.
-        let held = unsafe { &(*(q as *const Queue)).held };
-        let mut held = lock(held);
-        held.retain(|item| !matches!(item, Held::Signal(f, _) | Held::Wait(f, ..) if *f == fence));
+    {
+        let _guard = releasing(Releaser::Fence);
+        let queues = lock(&WAITING).clone();
+        for q in queues {
+            // SAFETY: `RELEASING` is held, so every queue in `WAITING` is live.
+            let held = unsafe { &(*(q as *const Queue)).held };
+            let mut held = lock(held);
+            held.retain(|item| !matches!(item, Held::Signal(f, _) | Held::Wait(f, ..) if *f == fence));
+        }
+    }
+    // Hand off any speculative rescan that saw `RELEASING` busy while purging.
+    if RECHECK.load(Ordering::SeqCst) {
+        release_held(false, Releaser::Fence);
     }
 }
 

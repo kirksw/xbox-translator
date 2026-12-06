@@ -3340,7 +3340,7 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         return;
     }
     let Some(ready) = made() else { return };
-    let done = crate::list::with_recording(list as crate::object::This, |l, state| {
+    let done = crate::list::enqueue_recording(list as crate::object::This, move |l, state| {
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
@@ -3350,7 +3350,7 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
             state.host_compute_lost();
         }
     });
-    if done.is_none() {
+    if !done {
         C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
     }
 }

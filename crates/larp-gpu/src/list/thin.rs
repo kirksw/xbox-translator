@@ -19,7 +19,9 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
 /// Words after which a stream is handed off to the thin-translator workers.
-const CHUNK: usize = 1024;
+/// 512 words (4 KiB) fits in L1 cache and lets workers start translating
+/// small/medium lists well before the title calls `Close()`.
+const CHUNK: usize = 512;
 /// Words needed to store one snapshotted [`RtvRecord`].
 const RECORD_WORDS: usize = size_of::<RtvRecord>().div_ceil(8);
 
@@ -323,8 +325,9 @@ impl Drop for Recording {
     }
 }
 
-/// Frees any boxed upload chunks owned by `OP_UPLOAD` packets in a stream that
-/// was never translated (e.g. a list reset or dropped without closing).
+/// Frees any boxed upload chunks (`OP_UPLOAD`) or deferred external closures
+/// (`OP_EXTERNAL`) in a stream that was never translated (e.g. a list reset or
+/// dropped without closing).
 fn free_untranslated_uploads(stream: &[u64]) {
     let mut i = 0;
     while i < stream.len() {
@@ -335,6 +338,10 @@ fn free_untranslated_uploads(stream: &[u64]) {
             // SAFETY: raw pointer from `Box::into_raw` in `thin_allocate_upload`,
             // never consumed by `translate`.
             unsafe { drop(Box::from_raw(stream[i + 1] as *mut Vec<u8>)) };
+        } else if op == OP_EXTERNAL && len >= 1 && i + 1 < stream.len() {
+            // SAFETY: raw pointer from `Box::into_raw` in `put_external`,
+            // never consumed by `translate`.
+            unsafe { drop(Box::from_raw(stream[i + 1] as *mut External)) };
         }
         i += 1 + len;
     }
@@ -369,7 +376,7 @@ fn back_list(kind: u32) -> This {
 
 fn start() -> bool {
     let default_threads = std::thread::available_parallelism()
-        .map(|n| (n.get() / 2).clamp(2, 8))
+        .map(|n| (n.get() * 3 / 5).clamp(2, 12))
         .unwrap_or(4);
     let threads = std::env::var("LARP_THIN_THREADS")
         .ok()
@@ -455,6 +462,22 @@ pub(crate) fn finish_submitted(lists: &[This]) -> (Vec<Arc<Recording>>, Vec<This
     let recordings = enqueue_submitted(lists);
     let backs = wait_recordings(&recordings);
     (recordings, backs)
+}
+
+/// Deferred closure recorded into a thin command list (`OP_EXTERNAL`), run
+/// on the backing `List`'s `(HostList, &mut State)` in exact command order
+/// without flushing or blocking the title recording thread (`rt.rs`).
+pub(super) type External = Box<dyn FnOnce(&crate::host::HostList, &mut crate::draw::State) + Send>;
+
+/// Enqueues `work` into thin list `this` without blocking the calling thread.
+/// Returns `true` if enqueued (or `false` if the front list is closed/unbegun).
+pub(super) fn put_external(this: This, work: External) -> bool {
+    let front = front(this);
+    if front.closed || front.recording.is_none() {
+        return false;
+    }
+    front.put(OP_EXTERNAL, &[Box::into_raw(Box::new(work)) as u64]);
+    true
 }
 
 /// Flushes a thin list and returns its caught-up backing `List` for `with_recording`.
@@ -563,6 +586,7 @@ const OP_END_QUERY: u64 = 49;
 const OP_RESOLVE_QUERIES: u64 = 50;
 const OP_SYNC_CACHE: u64 = 51;
 const OP_SYNC_WAIT: u64 = 52;
+const OP_EXTERNAL: u64 = 53;
 
 /// Pure state-set opcodes where consecutive identical calls are idempotent.
 /// Table binds with a fresh transient-fill layout (`args[2] != 0`) and root
@@ -1153,6 +1177,14 @@ fn translate(list: This, stream: &[u64], abandoned: impl Fn() -> bool) -> bool {
             // SAFETY: boxed `Vec<u8>` allocated by `thin_allocate_upload`, named once.
             let chunk = *unsafe { Box::from_raw(w[0] as *mut Vec<u8>) };
             super::push_upload_chunk(list, chunk);
+            continue;
+        }
+        if op == OP_EXTERNAL {
+            // SAFETY: boxed `External` allocated by `put_external`, named once.
+            let work = *unsafe { Box::from_raw(w[0] as *mut External) };
+            if !skip {
+                super::with_state(list, work);
+            }
             continue;
         }
         if skip && op != OP_CLOSE && op != OP_RESET {

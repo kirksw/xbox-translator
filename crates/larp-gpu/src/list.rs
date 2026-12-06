@@ -236,9 +236,41 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
     list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
 }
 
+/// Enqueues `f` to run on the host list and draw state of `this` in exact
+/// command order without flushing or blocking the title recording thread on
+/// thin command lists (`LARP_THIN=1`). Returns `true` if `this` is one of our
+/// lists and the work was queued (or executed synchronously when non-thin).
+pub(crate) fn enqueue_recording(
+    this: This,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) + Send + 'static,
+) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: the title passes a command list, ours or not: an object whose first field is
+    // its function table.
+    let table = unsafe { this.cast::<*const ()>().read() };
+    if table == THIN_FUNCTIONS.0.as_ptr().cast() || table == NEWER_THIN_FUNCTIONS.0.as_ptr().cast() {
+        return thin::put_external(this, Box::new(f));
+    }
+    if table != LIST_FUNCTIONS.0.as_ptr().cast() && table != NEWER_LIST_FUNCTIONS.0.as_ptr().cast() {
+        return false;
+    }
+    let ptr = this.cast_mut().cast::<List>();
+    // SAFETY: one of our non-thin lists, by its table; single-threaded while recording.
+    let Some(host) = (unsafe { (*ptr).host.as_ref() }) else {
+        return false;
+    };
+    // SAFETY: disjoint field from `host`.
+    let state = unsafe { &mut *std::ptr::addr_of_mut!((*ptr).state) };
+    f(host, state);
+    true
+}
+
 /// Runs `f` on the host list and draw state of the title's list `this`, if it is one of
 /// ours (its function table is ours) and has a host list: for work of the layer's that a
 /// hooked call of the title records in the middle of the list (`crate::rt`).
+#[allow(dead_code)]
 pub(crate) fn with_recording<R>(
     this: This,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) -> R,
