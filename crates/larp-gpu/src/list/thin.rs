@@ -68,14 +68,16 @@ impl Drop for Front {
 
 impl Front {
     /// Abandons the current recording if it was never submitted, waiting for
-    /// any in-flight worker chunk to finish before returning so the title may
-    /// safely release objects referenced by earlier packets in this list.
+    /// any in-flight worker chunk to finish and closing its backing list now
+    /// (before returning to the title) so neither packet replay nor close-time
+    /// fills can touch title memory after `reset`/`release` returns.
     pub(super) fn leave(&mut self) {
         if let Some(recording) = self.recording.take()
             && !self.submitted
         {
             recording.abandoned.store(true, Release);
             recording.caught_up();
+            recording.close_abandoned();
         }
         free_untranslated_uploads(&self.words);
         self.words.clear();
@@ -247,6 +249,19 @@ impl Recording {
             inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
         }
         inner.waiters -= 1;
+    }
+
+    /// Closes an abandoned recording's backing list synchronously before
+    /// `Front::leave` returns (after `caught_up()` guarantees no worker is
+    /// still running chunks for it), so `Recording::drop` on a worker thread
+    /// never runs close-time fills after the title reuses its memory.
+    fn close_abandoned(&self) {
+        let mut inner = held(&self.inner);
+        if inner.back != 0 && !inner.closed {
+            #[cfg(not(test))]
+            super::close(inner.back as This);
+            inner.closed = true;
+        }
     }
 
     /// The backing `List` pointer (null if never begun).
@@ -1213,15 +1228,11 @@ fn translate(list: This, stream: &[u64], abandoned: impl Fn() -> bool) -> bool {
             }
             OP_HEAPS => state::heaps(list, w[0] as u32, at(w, 1, w[0] as usize)),
             OP_COMPUTE_TABLE => {
-                if w[2] != 0 {
-                    crate::tablefill::restore_note(w[1], w[2]);
-                }
+                crate::tablefill::restore_note(w[1], w[2]);
                 state::compute_table(list, w[0] as u32, w[1]);
             }
             OP_GRAPHICS_TABLE => {
-                if w[2] != 0 {
-                    crate::tablefill::restore_note(w[1], w[2]);
-                }
+                crate::tablefill::restore_note(w[1], w[2]);
                 state::graphics_table(list, w[0] as u32, w[1]);
             }
             OP_COMPUTE_CONSTANT => state::compute_constant(list, w[0] as u32, w[1] as u32, (w[0] >> 32) as u32),
@@ -1235,15 +1246,11 @@ fn translate(list: This, stream: &[u64], abandoned: impl Fn() -> bool) -> bool {
             OP_COMPUTE_VIEW => state::compute_view(list, w[0] as u32, w[1]),
             OP_GRAPHICS_VIEW => state::graphics_view(list, w[0] as u32, w[1]),
             OP_COMPUTE_SRV => {
-                if w[2] != 0 {
-                    crate::rootsize::restore_for_thin(true, w[1], w[2]);
-                }
+                crate::rootsize::restore_for_thin(true, w[1], w[2]);
                 state::compute_srv(list, w[0] as u32, w[1]);
             }
             OP_GRAPHICS_SRV => {
-                if w[2] != 0 {
-                    crate::rootsize::restore_for_thin(false, w[1], w[2]);
-                }
+                crate::rootsize::restore_for_thin(false, w[1], w[2]);
                 state::graphics_srv(list, w[0] as u32, w[1]);
             }
             OP_COMPUTE_UAV => state::compute_uav(list, w[0] as u32, w[1]),

@@ -1377,20 +1377,23 @@ pub(crate) fn pack_groups(count: u32, groups: *const u8, out: &mut Vec<u8>) -> u
                     }
                 }
                 GROUP_TEXTURE => {
-                    // Copy initialized fields of each `TextureRecord` with `_pad: 0`
-                    // so we never read potentially uninitialized trailing padding.
-                    let records = unsafe {
-                        std::slice::from_raw_parts(g.records.cast::<TextureRecord>(), g.count as usize)
-                    };
-                    for r in records {
-                        let clean = TextureRecord {
-                            sync: r.sync,
-                            access: r.access,
-                            layout: r.layout,
-                            resource: r.resource,
-                            sub: r.sub,
-                            flags: r.flags,
-                            _pad: 0,
+                    // Read only the semantic fields via raw pointers (never
+                    // forming `&[TextureRecord]` over caller memory whose
+                    // trailing `_pad` bytes may be uninitialized).
+                    let base = g.records.cast::<TextureRecord>();
+                    for idx in 0..(g.count as usize) {
+                        // SAFETY: `g.records` points to `g.count` valid records.
+                        let clean = unsafe {
+                            let r = base.add(idx);
+                            TextureRecord {
+                                sync: std::ptr::addr_of!((*r).sync).read(),
+                                access: std::ptr::addr_of!((*r).access).read(),
+                                layout: std::ptr::addr_of!((*r).layout).read(),
+                                resource: std::ptr::addr_of!((*r).resource).read(),
+                                sub: std::ptr::addr_of!((*r).sub).read(),
+                                flags: std::ptr::addr_of!((*r).flags).read(),
+                                _pad: 0,
+                            }
                         };
                         let bytes = unsafe {
                             std::slice::from_raw_parts((&raw const clean).cast::<u8>(), size_of::<TextureRecord>())

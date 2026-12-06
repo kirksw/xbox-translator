@@ -218,12 +218,17 @@ pub(crate) fn take_for_thin(compute: bool, address: u64) -> Option<u64> {
     })
 }
 
-/// Restores a captured root-SRV size note on a thin-list translator worker
-/// thread right before replaying `state::*_srv` (`LARP_THIN=1`).
+/// Restores (or clears when `size == 0`) a captured root-SRV size note on a
+/// thin-list translator worker thread right before replaying `state::*_srv`
+/// (`LARP_THIN=1`).
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn restore_for_thin(compute: bool, address: u64, size: u64) {
     SET.with(|set| {
-        set[usize::from(compute)].set((address, size, crate::frame::current()));
+        if size == 0 {
+            set[usize::from(compute)].set((0, 0, 0));
+        } else {
+            set[usize::from(compute)].set((address, size, crate::frame::current()));
+        }
     });
 }
 
