@@ -6,12 +6,17 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
-    cc::Build::new()
+    let mut build = cc::Build::new();
+    build
         .cpp(true)
         .std("c++17")
         .include("d3d12ma")
         .file("d3d12ma/D3D12MemAlloc.cpp")
         .file("d3d12ma/shim.cpp")
-        .warnings(false)
-        .compile("larp_d3d12ma");
+        .flag_if_supported("/arch:AVX2")
+        .warnings(false);
+    if std::env::var("PROFILE").as_deref() != Ok("debug") {
+        build.define("NDEBUG", None);
+    }
+    build.compile("larp_d3d12ma");
 }
