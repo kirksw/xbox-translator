@@ -27,6 +27,17 @@ pub(crate) fn env_bool_opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> 
     })
 }
 
+/// An optimization not yet measured on this tree: OFF unless `<FLAG>` is `1`
+/// or `on`.
+#[inline]
+pub(crate) fn env_opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+    *cell.get_or_init(|| {
+        let on = std::env::var_os(var).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"));
+        tracing::info!(on, "perf: {label} ({var}, opt-in)");
+        on
+    })
+}
+
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -49,6 +60,12 @@ pub(crate) fn opt_view_mirror() -> bool {
 pub(crate) fn opt_list_reuse() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_OPT_LIST_REUSE", "command-list reset/recycle fast path")
+}
+
+#[inline]
+pub(crate) fn opt_slot_blocks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_opt_in(&ON, "LARP_OPT_SLOT_BLOCKS", "blocks of dynamic descriptor slots per thread")
 }
 
 #[inline]
