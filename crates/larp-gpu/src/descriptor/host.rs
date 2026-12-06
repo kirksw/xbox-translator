@@ -303,21 +303,34 @@ impl HeapPass {
 
     /// Attempts to read a published snapshot for `frame`, observe an in-flight
     /// pass from another thread, or claim ownership of running the pass.
+    ///
+    /// If an older frame's claim (`at < frame`) is still in flight, waits for
+    /// that claim's ticket to finish before claiming `frame`, serializing
+    /// successive frame passes per heap so a newer owner can never overtake an
+    /// unfinished older claim.
     pub(crate) fn try_claim(&self, frame: u64) -> ClaimResult {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, spans)) = &state.done
-            && *at >= frame
-        {
-            return ClaimResult::Done(spans.clone());
+        loop {
+            let older = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((at, spans)) = &state.done
+                    && *at >= frame
+                {
+                    return ClaimResult::Done(spans.clone());
+                }
+                if let Some((at, ticket)) = &state.claimed {
+                    if *at >= frame {
+                        return ClaimResult::Pending(ticket.clone());
+                    }
+                    ticket.clone()
+                } else {
+                    let ticket = std::sync::Arc::new(HeapPassTicket::default());
+                    state.claimed = Some((frame, ticket.clone()));
+                    return ClaimResult::Owner(ticket);
+                }
+            };
+            // Wait outside `self.state` for the older frame's claim to finish.
+            let _ = older.wait();
         }
-        if let Some((at, ticket)) = &state.claimed
-            && *at >= frame
-        {
-            return ClaimResult::Pending(ticket.clone());
-        }
-        let ticket = std::sync::Arc::new(HeapPassTicket::default());
-        state.claimed = Some((frame, ticket.clone()));
-        ClaimResult::Owner(ticket)
     }
 
     /// The pass for `frame` completed with `spans` (never lowered).
@@ -328,17 +341,18 @@ impl HeapPass {
         }
     }
 
-    /// Publishes `spans` for `frame`, clears `claimed` if it still points to
-    /// `ticket`, and fulfills `ticket` so all pending lists tied to this claim
+    /// Publishes `spans` for `frame` if `ticket` is still the active claim
+    /// (preventing a pre-`clear()` owner from repopulating `done`), clears
+    /// `claimed`, and fulfills `ticket` so all pending lists tied to this claim
     /// receive `spans`.
     fn publish_claim(&self, frame: u64, ticket: &std::sync::Arc<HeapPassTicket>, spans: HeapSpans) {
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.done.as_ref().is_none_or(|(at, _)| *at < frame) {
-                state.done = Some((frame, spans.clone()));
-            }
             if state.claimed.as_ref().is_some_and(|(_, cur)| std::sync::Arc::ptr_eq(cur, ticket)) {
                 state.claimed = None;
+                if state.done.as_ref().is_none_or(|(at, _)| *at < frame) {
+                    state.done = Some((frame, spans.clone()));
+                }
             }
         }
         ticket.complete(spans);
@@ -4809,8 +4823,9 @@ mod tests {
             _ => panic!("expected Done for already-published frame 11"),
         }
 
-        // If an owner for frame 12 drops its ClaimGuard without completing,
-        // a waiter receives None (explicit abort, never a stale snapshot).
+        // Overlapping newer-frame claim (frame 13) must wait for unfinished
+        // frame 12's claim so frame 13 cannot overtake frame 12 and feed S13
+        // into frame 12's pending ticket.
         let ticket12 = match pass.try_claim(12) {
             ClaimResult::Owner(t) => t,
             _ => panic!("expected Owner for frame 12"),
@@ -4819,9 +4834,40 @@ mod tests {
             ClaimResult::Pending(t) => t,
             _ => panic!("expected Pending for frame 12"),
         };
-        let guard12 = HeapPassClaim::new(&pass, ticket12);
-        let waiter2 = std::thread::spawn(move || ticket12_pending.wait());
-        drop(guard12);
+        let pass_next = pass.clone();
+        let snap13 = empty();
+        let snap13_pub = snap13.clone();
+        let claim13_thread = std::thread::spawn(move || {
+            let t13 = match pass_next.try_claim(13) {
+                ClaimResult::Owner(t) => t,
+                _ => panic!("expected Owner for frame 13 after frame 12 completes"),
+            };
+            HeapPassClaim::new(&pass_next, t13).complete(13, snap13_pub);
+        });
+        // Give thread 13 time to enter `try_claim(13)` and block on ticket12.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        assert!(pass.done(13).is_none(), "frame 13 must not overtake unfinished frame 12");
+        let snap12 = empty();
+        HeapPassClaim::new(&pass, ticket12).complete(12, snap12.clone());
+        claim13_thread.join().unwrap();
+        let got12 = ticket12_pending.wait().expect("frame 12 ticket must resolve to snap12");
+        assert!(std::sync::Arc::ptr_eq(&got12, &snap12));
+        let got13 = pass.done(13).expect("frame 13 should now be published");
+        assert!(std::sync::Arc::ptr_eq(&got13, &snap13));
+
+        // If an owner for frame 14 drops its ClaimGuard without completing,
+        // a waiter receives None (explicit abort, never a stale snapshot).
+        let ticket14 = match pass.try_claim(14) {
+            ClaimResult::Owner(t) => t,
+            _ => panic!("expected Owner for frame 14"),
+        };
+        let ticket14_pending = match pass.try_claim(14) {
+            ClaimResult::Pending(t) => t,
+            _ => panic!("expected Pending for frame 14"),
+        };
+        let guard14 = HeapPassClaim::new(&pass, ticket14);
+        let waiter2 = std::thread::spawn(move || ticket14_pending.wait());
+        drop(guard14);
         assert!(waiter2.join().unwrap().is_none(), "aborted claim must return None");
 
         // Clear resets both done and claimed.

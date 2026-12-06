@@ -5058,10 +5058,10 @@ pub(crate) fn forget_heap_spans(id: u64) {
 fn resolve_pending_heap_spans(runs: &[&HostList]) {
     let mut pending: Vec<(usize, u64, u64, std::sync::Arc<crate::descriptor::host::HeapPassTicket>)> = Vec::new();
     for (idx, list) in runs.iter().enumerate() {
-        let mut d = list.deferred();
+        let d = list.deferred();
         if !d.pending_heap_spans.is_empty() {
-            for (heap_id, frame, ticket) in d.pending_heap_spans.drain(..) {
-                pending.push((idx, heap_id, frame, ticket));
+            for (heap_id, frame, ticket) in &d.pending_heap_spans {
+                pending.push((idx, *heap_id, *frame, ticket.clone()));
             }
         }
     }
@@ -5071,7 +5071,17 @@ fn resolve_pending_heap_spans(runs: &[&HostList]) {
     let _zone = larp_tracy::zone!("heap_pass: wait at submit");
     for (idx, heap_id, frame, ticket) in pending {
         match ticket.wait() {
-            Some(spans) => runs[idx].keep_heap_spans(heap_id, frame, spans),
+            Some(spans) => {
+                let mut d = runs[idx].deferred();
+                if let Some(pos) = d
+                    .pending_heap_spans
+                    .iter()
+                    .position(|(_, _, t)| std::sync::Arc::ptr_eq(t, &ticket))
+                {
+                    d.pending_heap_spans.swap_remove(pos);
+                    d.heap_spans.push((heap_id, frame, spans));
+                }
+            }
             None => fail(format_args!(
                 "heap pass for heap {heap_id} frame {frame} aborted before publishing spans"
             )),
