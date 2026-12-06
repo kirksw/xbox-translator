@@ -2456,7 +2456,6 @@ impl HostHeap {
             }
             return None;
         };
-        let mut prewarm: Option<(u64, u64)> = None;
         if !again && prev_made == key {
             // The title wrote back the view the slot shows: a hold of the
             // slot for another record is over.
@@ -2552,9 +2551,6 @@ impl HostHeap {
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
-            if later && view.is_buffer() {
-                prewarm = buffer_extent(&view);
-            }
             self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
@@ -2635,10 +2631,6 @@ impl HostHeap {
             if !skip_keep_none {
                 self.keep(index, kept.flatten());
             }
-        }
-        drop(_made_guard);
-        if let Some((base, width)) = prewarm {
-            crate::shadow::enqueue_prewarm(base, width);
         }
         Some(view)
     }

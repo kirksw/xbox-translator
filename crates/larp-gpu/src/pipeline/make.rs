@@ -1261,14 +1261,14 @@ fn live_worker_cap() -> u64 {
     (logical / 4).clamp(2, 4) as u64
 }
 
-fn next(live_cap: u64) -> (Arc<Pending>, bool, bool) {
+fn next(live_cap: u64) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let in_gameplay = !holding_input() && crate::frame::current() >= 120;
         let allow_queued = !in_gameplay || BUSY.load(Ordering::Relaxed) < live_cap;
-        if let Some((p, urgent)) = queue.pop(allow_queued) {
+        if let Some((p, _urgent)) = queue.pop(allow_queued) {
             BUSY.fetch_add(1, Ordering::Relaxed);
-            return (p, urgent, in_gameplay);
+            return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -1333,30 +1333,18 @@ fn workers() -> bool {
                 builder = builder.stack_size(stack);
             }
             let spawned = builder.spawn(move || {
-                    // Below the title's own threads (loading, recording).
+                    // Below the title's own threads (loading, recording). Kept at
+                    // BELOW_NORMAL (not LOWEST) so a draw that later waits on an
+                    // in-flight compute/bake compile avoids priority inversion,
+                    // while `live_worker_cap` limits concurrency during gameplay.
                     // SAFETY: a plain call on our own thread.
-                    let mut lowest = false;
                     unsafe {
                         use windows::Win32::System::Threading::*;
                         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                     }
                     loop {
                         let asked = Instant::now();
-                        let (p, urgent, in_gameplay) = next(live_cap);
-                        let want_lowest = in_gameplay && !urgent;
-                        if want_lowest != lowest {
-                            lowest = want_lowest;
-                            // SAFETY: a plain call on our own thread.
-                            unsafe {
-                                use windows::Win32::System::Threading::*;
-                                let prio = if lowest {
-                                    THREAD_PRIORITY_LOWEST
-                                } else {
-                                    THREAD_PRIORITY_BELOW_NORMAL
-                                };
-                                let _ = SetThreadPriority(GetCurrentThread(), prio);
-                            }
-                        }
+                        let p = next(live_cap);
                         let began = Instant::now();
                         p.make();
                         {

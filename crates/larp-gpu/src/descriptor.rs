@@ -349,6 +349,9 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
+        // Synchronously clear any early-prepass pointer under `HEAP_PICKS`
+        // *before* `self.memory` or `self.host` is dropped.
+        crate::draw::unregister_early_heap(at);
         shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
     }
 }
