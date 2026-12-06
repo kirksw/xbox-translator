@@ -10007,6 +10007,9 @@ impl Host {
         // close that would send them up has not come or comes later. Its
         // bytes as they are now go up ahead of this submission, as the
         // console's GPU reads them when the list runs.
+        // Each object goes up once a submission however many of its lists used it: every
+        // upload lands ahead of all of them and reads the same title memory.
+        SENT_OBJECTS.with_borrow_mut(|sent| sent.clear());
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
@@ -10014,6 +10017,9 @@ impl Host {
             crate::barriers::submitted(l);
             let used = l.take_open_uses();
             for object in used.iter().filter(|o| o.in_class()) {
+                if !SENT_OBJECTS.with_borrow_mut(|sent| sent.first(object)) {
+                    continue;
+                }
                 crate::bufobj::lock_event(object);
                 if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
                     crate::bufobj::sent_at_submission(object.len as u64);
@@ -15185,3 +15191,56 @@ fn pump() {
 
 #[cfg(test)]
 pub(crate) mod wait_test_support;
+
+/// The buffer objects already sent up in this submission. About two a
+/// submission (14,768 sends over 6,971 submissions in a 30 s capture), so a
+/// list checked in order, kept between submissions so it allocates once.
+
+struct SentOnce<T>(Vec<*const T>);
+
+impl<T> SentOnce<T> {
+    const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// True the first time `object` (by allocation) is seen since [`Self::clear`].
+    fn first(&mut self, object: &std::sync::Arc<T>) -> bool {
+        let at = std::sync::Arc::as_ptr(object);
+        if self.0.contains(&at) {
+            return false;
+        }
+        self.0.push(at);
+        true
+    }
+}
+
+thread_local! {
+    static SENT_OBJECTS: std::cell::RefCell<SentOnce<crate::bufobj::Object>> = const { std::cell::RefCell::new(SentOnce::new()) };
+}
+
+#[cfg(test)]
+mod sent_once_tests {
+    use super::SentOnce;
+    use std::sync::Arc;
+
+    /// What the submission loop sends: each object once however many lists
+    /// used it, distinct objects each once, and again after a clear.
+    #[test]
+    fn each_object_once_a_submission() {
+        let shared = Arc::new(1u32);
+        let (a, b) = (Arc::new(2u32), Arc::new(2u32)); // equal values, distinct objects
+        let lists = [vec![shared.clone(), a.clone()], vec![shared.clone(), b.clone(), a.clone()]];
+        let mut sent = SentOnce::new();
+        let mut sends = 0;
+        for list in &lists {
+            sends += list.iter().filter(|o| sent.first(o)).count();
+        }
+        assert_eq!(sends, 3);
+        sent.clear();
+        assert!(sent.first(&shared), "a new submission sends it again");
+    }
+}

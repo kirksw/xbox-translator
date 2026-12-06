@@ -248,6 +248,9 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // More title worker threads (`LARP_TITLE_WORKERS=<pool 0>,<pool 1>`, an experiment, off by default).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::workers::install(&hash, image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
