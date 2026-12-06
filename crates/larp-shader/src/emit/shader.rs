@@ -1301,8 +1301,8 @@ mod mesh_ls32_tests {
 
     #[test]
     fn mesh_ls32_adaptive_folding_and_safety_guards() {
-        use super::super::{MeshLs32, TEST_MESH_LS32, set_host_max_wave};
-        set_host_max_wave(32);
+        use super::super::{MeshLs32, TEST_MESH_LS32, lower::with_host_max_wave};
+        with_host_max_wave(32, || {
 
         struct ResetMode(Option<MeshLs32>);
         impl Drop for ResetMode {
@@ -1419,5 +1419,6 @@ mod mesh_ls32_tests {
             assert!(!bad.try_fold_mesh_wave32(), "{label} mesh must NEVER fold to LS=32");
             assert_eq!(bad.threads, Some([128, 1, 1]), "{label} must preserve threads=[128,1,1]");
         }
+        });
     }
 }

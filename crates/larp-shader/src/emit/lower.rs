@@ -1063,7 +1063,7 @@ pub(super) fn lane_uniform(
             if st.guards[b][i].is_some() {
                 continue; // lanes outside EXEC keep another value
             }
-            let alike = ops.iter().all(|op| match *op {
+            let explicit_alike = ops.iter().all(|op| match *op {
                 Operand::Vector { reg, .. } => {
                     // every dword of the operand the instruction reads from that register on
                     let read: Vec<Value> =
@@ -1077,7 +1077,18 @@ pub(super) fn lane_uniform(
                 }
                 _ => true,
             });
-            if alike {
+            // Also check implicit scalar reads (e.g., VCC on `v_div_fmas_f32` or
+            // `v_cndmask_b32`): a lane-varying implicit mask makes the result
+            // non-uniform even when explicit sources are constants or uniform scalars.
+            // (Skip `Reg::V(_)` here: VALU instructions record the old destination VGPR
+            // in `inst.reads` for masked lanes, which is unused when `guards[b][i].is_none()`.)
+            let implicit_alike = inst.reads.iter().all(|&(reg, x)| match reg {
+                Reg::S(code) if code != EXEC && code != EXEC + 1 && code != NULL => {
+                    !tainted.contains(&x) && (!is_mask(x) || same.contains(&x))
+                }
+                _ => true,
+            });
+            if explicit_alike && implicit_alike {
                 same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
             }
         }
@@ -2231,6 +2242,20 @@ pub fn set_host_native16(on: bool) {
 #[cfg(test)]
 thread_local! {
     static TEST_NATIVE16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_MAX_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_host_max_wave<R>(lanes: u32, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_MAX_WAVE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_MAX_WAVE.with(|c| c.replace(Some(lanes)));
+    let _guard = Reset(prev);
+    f()
 }
 
 /// Whether native SM 6.2 16-bit shader ops are reported supported by the host device.
@@ -2439,6 +2464,10 @@ pub fn host_uses_wave32() -> bool {
     // (lane pairs: lowered for waves of 64, which the pairing then makes of the host's)
     if LANE_PAIRS.get() {
         return false;
+    }
+    #[cfg(test)]
+    if let Some(lanes) = TEST_MAX_WAVE.with(std::cell::Cell::get) {
+        return lanes == 32;
     }
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
 }
@@ -6940,7 +6969,20 @@ impl<'a> Lower<'a> {
             }
         }
         let pre_guard = self.guard(b, j).ok()?;
-        Some((pre_guard, out))
+        let flat = if self.console_lanes {
+            self.s.flags |= flags::WAVE_OPS;
+            self.console_thread()
+        } else {
+            let (e, i32t) = (self.s.entry, self.s.t.i32);
+            self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[])
+        };
+        let (c, zero) = (self.cur, self.s.m.i32(0));
+        let is_first = self.s.m.cmp(c, pred::EQ, flat, zero);
+        let elected = match pre_guard {
+            Some(g) => self.s.m.bin(c, Bin::And, g, is_first),
+            None => is_first,
+        };
+        Some((Some(elected), out))
     }
 
     /// LDS (thread-group shared memory) and `ds_swizzle`.
@@ -11787,7 +11829,10 @@ impl<'a> Lower<'a> {
         let i32t = self.s.t.i32;
         let f32t = self.s.t.f32;
         let native = self.native_f16() && v.sdwa.is_none();
-        let native_rne = native && !matches!(self.mode16, Round16::Explicit(1..=3));
+        // Keep the widened f32 path when `v.omod != 0` so output modifiers
+        // apply before narrowing to f16 (matching GFX10 / avoiding premature
+        // f16 overflow to +inf before omod=0.5).
+        let native_rne = native && v.omod == 0 && !matches!(self.mode16, Round16::Explicit(1..=3));
         if name == "v_cvt_f32_f16" {
             if native {
                 let h = self.half_f16_src(inst, 0)?;

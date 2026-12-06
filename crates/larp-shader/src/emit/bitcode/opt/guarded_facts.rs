@@ -417,12 +417,15 @@ impl Module {
                     let sd = arm_true(&self.insts, d, first);
                     let nfirst = subst(self, first, &d);
                     let nsecond = subst(self, second, &sd);
-                    let (na, nb) = if a_first {
-                        (nfirst, nsecond)
-                    } else {
-                        (nsecond, nfirst)
-                    };
-                    if (na, nb) != (a, b2) {
+                    if nsecond != second {
+                        // Guarding `second` with `first == true` can strip a
+                        // masking `select`, exposing poison when `first` is
+                        // false. Emit LLVM's poison-safe logical-and `select`
+                        // (`select nfirst, nsecond, false`) instead of strict `and`.
+                        self.insts[i as usize].op = Op::Select(nfirst, nsecond, false_k);
+                        changed = true;
+                    } else if nfirst != first {
+                        let (na, nb) = if a_first { (nfirst, second) } else { (second, nfirst) };
                         self.insts[i as usize].op = Op::Bin(Bin::And, na, nb);
                         changed = true;
                     }

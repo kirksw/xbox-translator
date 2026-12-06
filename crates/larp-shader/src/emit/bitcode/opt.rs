@@ -854,7 +854,7 @@ impl Module {
             }
             Op::Bin(Bin::URem, a, b) => {
                 let rem_max = if let Some((_, k)) = self.int_k(*b) {
-                    (k > 0).then_some((k as u32) - 1)
+                    u32::try_from(k).ok().and_then(|v| v.checked_sub(1))
                 } else {
                     self.u32_max_bound(*b, next).and_then(|bb| bb.checked_sub(1))
                 };
@@ -1776,19 +1776,40 @@ impl Module {
             a
         };
 
-        let mut handles: Vec<(u32, usize, HandleSig)> = Vec::new();
+        let mut handles: Vec<(u32, usize, HandleSig, bool)> = Vec::new();
         let mut groups: HashMap<HandleSig, Vec<(u32, usize)>> = HashMap::new();
         let mut sig_memo: Vec<Option<HandleSig>> = vec![None; self.insts.len()];
+        let mut uniform_memo: Vec<Option<bool>> = vec![None; self.insts.len()];
+        let is_safe_index = |v: V| -> bool {
+            match v {
+                V::Const(_) => true,
+                V::Inst(idx) => match &self.insts[idx as usize].op {
+                    // Clamped via `dx.op.binary.i32` UMin (opcode 40) against a constant bound.
+                    Op::Call(f, a)
+                        if self.funcs[*f as usize].name == "dx.op.binary.i32"
+                            && a.len() == 3
+                            && self.int_k(a[0]).is_some_and(|(_, op)| op == 40)
+                            && (matches!(a[1], V::Const(_)) || matches!(a[2], V::Const(_))) =>
+                    {
+                        true
+                    }
+                    _ => false,
+                },
+                _ => false,
+            }
+        };
         for &b in &tree.order {
             for &i in &self.blocks[b].body {
                 if let Op::Call(f, args) = &self.insts[i as usize].op
                     && self.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
                     && args.len() >= 4
                     && is_false(self, args[3])
+                    && super::uniformity::uniform(self, args[1], &mut uniform_memo, 16)
                     && let Some(sig) = self.inst_handle_sig(i, 16, &mut sig_memo)
                 {
+                    let safe_spec = is_safe_index(args[1]);
                     groups.entry(sig.clone()).or_default().push((i, b));
-                    handles.push((i, b, sig));
+                    handles.push((i, b, sig, safe_spec));
                 }
             }
         }
@@ -1821,7 +1842,31 @@ impl Module {
             }
         };
 
-        for (h, b, sig) in handles {
+        // True iff every path leaving `from` hits some block in `targets` before
+        // exiting the function (proving hoisting to `from` is non-speculative).
+        let must_reach = |from: usize, targets: &[usize]| -> bool {
+            let mut visited = vec![false; n];
+            let mut stack = vec![from];
+            visited[from] = true;
+            while let Some(u) = stack.pop() {
+                if targets.contains(&u) {
+                    continue;
+                }
+                let succs = successors(self.blocks[u].term);
+                if succs.is_empty() {
+                    return false;
+                }
+                for &s in succs.iter() {
+                    if !visited[s] {
+                        visited[s] = true;
+                        stack.push(s);
+                    }
+                }
+            }
+            true
+        };
+
+        for (h, b, sig, safe_spec) in handles {
             let Some(min_d) = handle_min_depth(h, &mut depth_memo) else {
                 continue;
             };
@@ -1833,7 +1878,12 @@ impl Module {
                 for &(_, other) in group {
                     lca = common(lca, other);
                 }
-                if min_d <= depth[lca] && lca != b && depth[lca] < depth[b] {
+                let target_blocks: Vec<usize> = group.iter().map(|&(_, blk)| blk).collect();
+                if min_d <= depth[lca]
+                    && lca != b
+                    && depth[lca] < depth[b]
+                    && (safe_spec || must_reach(lca, &target_blocks))
+                {
                     goal = Some(lca);
                 }
             }
@@ -1846,6 +1896,7 @@ impl Module {
                     && min_d <= depth[exit_dom]
                     && depth[exit_dom] < depth[b]
                     && goal.is_none_or(|g| depth[exit_dom] < depth[g])
+                    && (safe_spec || must_reach(exit_dom, &[b]))
                 {
                     goal = Some(exit_dom);
                 }
@@ -4519,19 +4570,32 @@ impl Module {
                             visit_mark[b] = mark;
                             visit_mark[to] = mark;
                             stack.clear();
+                            let mut blocked = false;
                             for &p in &tree.preds[to] {
+                                if p == to {
+                                    blocked = true;
+                                    break;
+                                }
                                 if visit_mark[p] != mark {
                                     visit_mark[p] = mark;
                                     stack.push(p);
                                 }
                             }
-                            let mut blocked = false;
-                            while let Some(u) = stack.pop() {
+                            while !blocked && let Some(u) = stack.pop() {
                                 if has_write[u] {
                                     blocked = true;
                                     break;
                                 }
                                 for &p in &tree.preds[u] {
+                                    // Reaching `to` again without passing through `b`
+                                    // means `to` lies on a cycle (including irreducible
+                                    // multi-entry cycles) that `b` is outside of; a
+                                    // sunk read could observe a store after `pos` on
+                                    // re-entry.
+                                    if p == to {
+                                        blocked = true;
+                                        break;
+                                    }
                                     if visit_mark[p] != mark {
                                         visit_mark[p] = mark;
                                         stack.push(p);
