@@ -780,15 +780,6 @@ enum QueuedOp {
         fence: usize,
         value: u64,
     },
-    Wait {
-        queue: usize,
-        fence: usize,
-        value: u64,
-        /// Pre-registered on the calling thread before `Queue::Wait` returns
-        /// so a CPU fence signal + rewind cannot be missed before `larp-submit`
-        /// pops this op.
-        latch: Arc<AtomicBool>,
-    },
 }
 
 struct SubmitLine {
@@ -862,14 +853,6 @@ fn submit_worker() {
             QueuedOp::Signal { queue, fence, value } => {
                 signal_now(queue as This, fence as This, value);
             }
-            QueuedOp::Wait {
-                queue,
-                fence,
-                value,
-                latch,
-            } => {
-                wait_now(queue as This, fence as This, value, Some(latch));
-            }
         }));
         {
             let mut line = lock(&SUBMIT_LINE);
@@ -901,6 +884,19 @@ pub(crate) fn drain_submit_line() {
     let target = line.next_seq;
     while line.done_seq < target {
         line = SUBMIT_DRAINED.wait(line).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Removes any `Held::Signal` or `Held::Wait` referencing `fence` from waiting
+/// queues when `fence` is being destroyed (called after `settle_for_fence()`).
+pub(crate) fn forget_fence(fence: usize) {
+    let _guard = releasing(Releaser::Fence);
+    let queues = lock(&WAITING).clone();
+    for q in queues {
+        // SAFETY: `RELEASING` is held, so every queue in `WAITING` is live.
+        let held = unsafe { &(*(q as *const Queue)).held };
+        let mut held = lock(held);
+        held.retain(|item| !matches!(item, Held::Signal(f, _) | Held::Wait(f, ..) if *f == fence));
     }
 }
 
@@ -1103,23 +1099,13 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
-    if async_submit_on() {
-        // Register the fence wait latch before returning to the title so a
-        // subsequent CPU fence signal + rewind cannot be missed before
-        // `larp-submit` processes this op.
-        let latch = crate::fence::register_wait(fence, value);
-        push_submit_op(QueuedOp::Wait {
-            queue: this as usize,
-            fence: fence as usize,
-            value,
-            latch,
-        });
-        return S_OK;
-    }
-    wait_now(this, fence, value, None)
+    // Drain prior async-submitted ops before registering the fence wait so
+    // any preceding `Signal` (including a rewind) executes in exact FIFO order.
+    drain_submit_line();
+    wait_now(this, fence, value)
 }
 
-fn wait_now(this: This, fence: This, value: u64, pre_latch: Option<Arc<AtomicBool>>) -> HRESULT {
+fn wait_now(this: This, fence: This, value: u64) -> HRESULT {
     if !this.is_null() {
         let now = crate::fence::value(fence);
         // Whether the title uses this at all (the first calls).
@@ -1131,7 +1117,7 @@ fn wait_now(this: This, fence: This, value: u64, pre_latch: Option<Arc<AtomicBoo
         }
         #[cfg(feature = "diagnostics")]
         crate::capture::op(this as usize, || format!("WAIT queue kind {} for fence {fence:?} value {value} (now {now})", queue(this).kind));
-        let latch = pre_latch.or_else(|| (now < value).then(|| crate::fence::register_wait(fence, value)));
+        let latch = (now < value).then(|| crate::fence::register_wait(fence, value));
         let behind = {
             let mut held = lock(&queue(this).held);
             let behind = !held.is_empty()
