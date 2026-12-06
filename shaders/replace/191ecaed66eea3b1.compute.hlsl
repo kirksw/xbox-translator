@@ -128,6 +128,7 @@ static const uint MAX_INDEX = 134217727u;     // and on a typed element index
 
 // The two group words of each exchange (one per console wave).
 groupshared uint wave_flags[8];
+groupshared uint tile_mark_flag;
 
 // ---------------------------------------------------------------------------------------------------
 // Views. A view is named by its table (0: user data 4, 1: user data 5) and the byte offset of its
@@ -404,6 +405,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
 
     // The words of the two exchanges below, cleared before either is written.
     if (gi < 8u) wave_flags[gi] = 0u;
+    if (gi == 0u) tile_mark_flag = 0u;
     GroupMemoryBarrierWithGroupSync();
 
     if (live) {
@@ -6537,6 +6539,12 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
     // of the group; here the first lane of each host wave that holds such a thread writes it. ----
     bool mark = live && scc;
     if (WaveActiveAnyTrue(mark) && WaveIsFirstLane())
+    {
+        uint prev;
+        InterlockedOr(tile_mark_flag, 1u, prev);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if ((gi == 0u) && (tile_mark_flag != 0u))
     {
         uint2 wh = raw_const(e_1_80, sh_1_80, 0x44u);                          // 0x7dfc
         uint nx = (uint(asfloat(view_dword(wh, 0u))) + 15u) >> 4u;      // 0x7e08, 0x7e1c, 0x7e24

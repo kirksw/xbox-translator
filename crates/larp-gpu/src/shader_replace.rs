@@ -914,3 +914,24 @@ pub(crate) fn report() {
          programs that do not translate"
     );
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn wave_reduction_guards_and_single_thread_tile_writes_stay_intact() {
+        let s_07c9 = include_str!("../../../shaders/replace/07c93bfb77fecebb.compute.hlsl");
+        assert!(s_07c9.contains("[WaveSize(32)]"));
+        assert!(s_07c9.contains("_13674.x | _13674.y"));
+        assert!(s_07c9.contains("if (_single_wave)"));
+        assert!(s_07c9.contains("_gs_tile_ballot[1u] = 0u;"));
+        assert!(s_07c9.contains("if (_single_wave_r)"));
+        assert!(s_07c9.contains("if (0u == _150)"));
+
+        let s_002e = include_str!("../../../shaders/replace/002e93a6cc2aa355.compute.hlsl");
+        assert!(s_002e.contains("if (0u == gl_LocalInvocationIndex)"));
+
+        let s_1f1f = include_str!("../../../shaders/replace/1f1fbd86759b3da2.compute.hlsl");
+        assert!(s_1f1f.contains("tree_sum()"));
+        assert!(s_1f1f.contains("sqrt(max(far2, 0.0f))"));
+    }
+}

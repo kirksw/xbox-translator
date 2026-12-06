@@ -1099,26 +1099,26 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     precise float u9 = mul_legacy(rv, s4p);
     precise float u22 = mad(-cb_, acc.a20, w22);
     ol = mad(ox2, ox2, ol);
-    u12 = sqrt(u12);
+    u12 = sqrt(max(u12, 0.0f));
     u9 = min(asfloat(0x3e3851ecu), u9);
     ol = mad(oz_, oz_, ol);
-    u2 = sqrt(u2);
+    u2 = sqrt(max(u2, 0.0f));
     precise float f8 = blend_ok ? pv8 : 0.0f;
-    precise float u13 = sqrt(u22);
+    precise float u13 = sqrt(max(u22, 0.0f));
     precise float u21 = 1.0f - u12;
-    precise float u14 = sqrt(u9);
+    precise float u14 = sqrt(max(u9, 0.0f));
     u2 = 1.0f - u2;
     precise float orr = rsqrt(ol);
     precise float u9b = 1.0f - u13;
-    precise float o12 = sqrt(u2);
+    precise float o12 = sqrt(max(u2, 0.0f));
     precise float u2b = u14 + acc.a11;
     precise float h14 = 0.5f * oz_;
     precise float h18 = 0.5f * orr;
-    precise float o9 = sqrt(u9b);
+    precise float o9 = sqrt(max(u9b, 0.0f));
     precise float o11 = saturate(1.0f - u2b);
     precise float enc_z = mad(h14, orr, 0.5f);   // v2
     precise float enc_y = mad(h18, oy2, 0.5f);   // v3
-    precise float o13 = sqrt(u21);
+    precise float o13 = sqrt(max(u21, 0.0f));
     precise float enc_x = mad(h18, ox2, 0.5f);   // v4
 
     // 0x31b0-0x3344: the six targets, read and written in place.

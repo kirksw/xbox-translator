@@ -372,7 +372,7 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
                 uint4 r = lane_pos[k];
                 if (r.w != 0u) far2 = max(far2, squared_distance(asfloat(r.xyz), mean));
             }
-            precise float radius = sqrt(far2);
+            precise float radius = sqrt(max(far2, 0.0f));
             // 0x1060-0x1068: the first valid lane's mask set, view and decal part.
             uint4 fp = lane_part[first];
             uint mask_set = fp.x, view = fp.y, decal_part = fp.z;
