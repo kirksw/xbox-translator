@@ -1588,7 +1588,35 @@ pub(crate) fn present(
     };
     let reset = p.anew || inputs.reset || p.earlier.is_none();
     let earlier = p.earlier.unwrap_or(view);
-    let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
+    // FSR, DittoSR, and MVFG treat `render` as `max_render`, so dynamic-res
+    // steps below the created ceiling reuse the existing context without
+    // destroying and recreating it.
+    let feature_fits = |f: &Feature| match wanted.generator {
+        Generator::Dlss => f.made_for == wanted,
+        Generator::Fsr | Generator::Ditto | Generator::Mvfg => {
+            f.made_for.generator == wanted.generator
+                && f.made_for.picture == wanted.picture
+                && f.made_for.flags == wanted.flags
+                && wanted.render[0] <= f.made_for.render[0]
+                && wanted.render[1] <= f.made_for.render[1]
+        }
+    };
+    let mut feature = p.feature.clone().filter(|f| feature_fits(f));
+    if feature.is_none() && p.feature.is_some() {
+        // Reclaim completed retiring work and drop the replaced FG context
+        // before allocating its replacement so old and new contexts do not
+        // overlap in VRAM.
+        // SAFETY: our fence.
+        let finished = unsafe { p.fence.GetCompletedValue() };
+        p.retiring.retain(|(value, _)| *value > finished);
+        if let Some(old) = p.feature.take() {
+            if Arc::strong_count(&old) == 1 {
+                drop(old);
+            } else {
+                p.retire(Box::new(old));
+            }
+        }
+    }
     let mut made = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
@@ -1622,26 +1650,36 @@ pub(crate) fn present(
                 list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
             }
             crate::barriers::record_textures(list, &unread);
-            list.ResourceBarrier(&[transition(
-                &pictures.kept,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            )]);
             if let Some(feature) = &feature {
-                let to_write: Vec<_> = pictures
-                    .generated
-                    .iter()
-                    .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
-                    .collect();
-                list.ResourceBarrier(&to_write);
+                use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+                // Batch `kept`, generated outputs, and optional `hudless`
+                // transitions into one stack-allocated `ResourceBarrier` call.
+                let mut pre_barriers = [const { std::mem::MaybeUninit::<D3D12_RESOURCE_BARRIER>::uninit() }; MOST_GENERATED as usize + 2];
+                let mut pre_len = 0usize;
+                pre_barriers[pre_len].write(transition(
+                    &pictures.kept,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                ));
+                pre_len += 1;
+                for g in &pictures.generated {
+                    pre_barriers[pre_len].write(transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                    pre_len += 1;
+                }
                 // The colour without the interface, read by the evaluation
                 // (ours, a copy's destination at rest).
                 if let Some(hudless) = &hudless {
-                    list.ResourceBarrier(&[transition(
+                    pre_barriers[pre_len].write(transition(
                         hudless,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    )]);
+                    ));
+                    pre_len += 1;
+                }
+                let pre_slice = std::slice::from_raw_parts(pre_barriers.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), pre_len);
+                list.ResourceBarrier(pre_slice);
+                for b in &mut pre_barriers[..pre_len] {
+                    b.assume_init_drop();
                 }
                 match &feature.of {
                     Of::Ngx(ngx) => {
@@ -1725,21 +1763,39 @@ pub(crate) fn present(
                         failure = context.generate(list, &frame).err();
                     }
                 }
-                let to_show: Vec<_> = pictures
-                    .generated
-                    .iter()
-                    .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
-                    .collect();
-                list.ResourceBarrier(&to_show);
+                let mut post_barriers = [const { std::mem::MaybeUninit::<D3D12_RESOURCE_BARRIER>::uninit() }; MOST_GENERATED as usize + 2];
+                let mut post_len = 0usize;
+                for g in &pictures.generated {
+                    post_barriers[post_len].write(transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST));
+                    post_len += 1;
+                }
                 if let Some(hudless) = &hudless {
-                    list.ResourceBarrier(&[transition(
+                    post_barriers[post_len].write(transition(
                         hudless,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         D3D12_RESOURCE_STATE_COPY_DEST,
-                    )]);
+                    ));
+                    post_len += 1;
                 }
+                post_barriers[post_len].write(transition(
+                    &pictures.kept,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    PICTURE_REST,
+                ));
+                post_len += 1;
+                let post_slice =
+                    std::slice::from_raw_parts(post_barriers.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), post_len);
+                list.ResourceBarrier(post_slice);
+                for b in &mut post_barriers[..post_len] {
+                    b.assume_init_drop();
+                }
+            } else {
+                list.ResourceBarrier(&[transition(
+                    &pictures.kept,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    PICTURE_REST,
+                )]);
             }
-            list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
     // What the list names, until it has run.

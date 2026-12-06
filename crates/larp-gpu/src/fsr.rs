@@ -144,8 +144,24 @@ pub fn version(library: ffx::Library) -> Option<String> {
 struct Runtime {
     /// The runtime that made it.
     library: ffx::Library,
+    /// Creation key for reuse across title frame resets.
+    flags: u32,
+    max_render: [u32; 2],
+    max_upscale: [u32; 2],
+    title_version: Option<u32>,
+    /// Force `reset = 1` on the first dispatch after adopting from cache.
+    reset_next: AtomicBool,
     /// One caller at a time (`crate::ffx::Api`).
     context: Mutex<ffx::Context>,
+}
+
+/// 1-slot reusable FidelityFX upscaler runtime cache across frame resets.
+static CACHED_RUNTIME: Mutex<Option<Arc<Runtime>>> = Mutex::new(None);
+
+/// Frees any cached FidelityFX upscaler runtime (e.g. when switching to DLSS).
+pub(crate) fn clear_cache() {
+    let old = CACHED_RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(old);
 }
 
 // SAFETY: the runtime's handle, used under its lock.
@@ -169,6 +185,16 @@ impl Drop for Runtime {
 /// The FSR side of a context the title made: the runtime's, if it made one.
 pub(crate) struct Context {
     runtime: Option<Arc<Runtime>>,
+}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        if let Some(rt) = self.runtime.take() {
+            rt.reset_next.store(true, Relaxed);
+            let old = CACHED_RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).replace(rt);
+            drop(old);
+        }
+    }
 }
 
 /// Since the start: contexts made and destroyed, and refused.
@@ -241,6 +267,24 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     let Some(api) = ffx::api(library) else { return refused("no FidelityFX runtime", ffx::ERROR) };
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
+    // Reuse a cached runtime when the title recreates an identical context on
+    // frame reset; drop any mismatched cached runtime before creating a new
+    // one to avoid 2x peak VRAM overlap.
+    {
+        let mut cache = CACHED_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rt) = cache.take() {
+            if rt.library == library
+                && rt.flags == title.flags
+                && rt.max_render == title.max_render
+                && rt.max_upscale == title.max_upscale
+                && rt.title_version == version
+            {
+                return (Context { runtime: Some(rt) }, ffx::OK);
+            }
+            drop(cache);
+            drop(rt);
+        }
+    }
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
     if version.is_some() {
         backend.header.next = &mut version_desc.header;
@@ -279,7 +323,20 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         "{name}: the title's upscaler context made"
     );
     *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = running;
-    (Context { runtime: Some(Arc::new(Runtime { library, context: Mutex::new(context) })) }, ffx::OK)
+    (
+        Context {
+            runtime: Some(Arc::new(Runtime {
+                library,
+                flags: title.flags,
+                max_render: title.max_render,
+                max_upscale: title.max_upscale,
+                title_version: version,
+                reset_next: AtomicBool::new(false),
+                context: Mutex::new(context),
+            })),
+        },
+        ffx::OK,
+    )
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -388,6 +445,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
+            if runtime.reset_next.swap(false, Relaxed) {
+                d.reset = 1;
+            }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the runtime's context, an open host list and live
             // host resources.

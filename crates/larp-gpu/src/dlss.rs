@@ -784,9 +784,41 @@ struct Feature {
     /// Render and output size it was made for.
     render: [u32; 2],
     output: [u32; 2],
-    /// Made to find the exposure itself (the context's flag, or a dispatch
-    /// without an exposure texture).
-    auto_exposure: bool,
+    /// Full NGX create flags and DLSS preset it was made with.
+    ngx_flags: i32,
+    preset: u32,
+    /// Force NGX `Reset = 1` on the first evaluation after adopting from cache.
+    reset_next: AtomicBool,
+}
+
+/// 1-slot reusable DLSS feature cache across title frame resets (`ffxDestroyContext`
+/// followed by `ffxCreateContext` with identical sizes/flags): avoids ~1.1–1.3 s
+/// synchronous NGX recreation stalls on settings changes and title resets.
+static CACHED_FEATURE: Mutex<Option<Arc<Feature>>> = Mutex::new(None);
+
+fn clear_cached_feature() {
+    let old = CACHED_FEATURE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(old);
+}
+
+fn ngx_create_flags(ctx_flags: u32, auto_exposure: bool) -> i32 {
+    let mut flags = 0;
+    if ctx_flags & FFX_HDR != 0 {
+        flags |= DLSS_IS_HDR;
+    }
+    if ctx_flags & FFX_DISPLAY_RESOLUTION_MV == 0 {
+        flags |= DLSS_MV_LOW_RES;
+    }
+    if ctx_flags & FFX_MV_JITTERED != 0 {
+        flags |= DLSS_MV_JITTERED;
+    }
+    if ctx_flags & FFX_DEPTH_INVERTED != 0 {
+        flags |= DLSS_DEPTH_INVERTED;
+    }
+    if auto_exposure {
+        flags |= DLSS_AUTO_EXPOSURE;
+    }
+    flags
 }
 
 impl Drop for Feature {
@@ -933,11 +965,16 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
     };
     let (fsr, code) = match upscaler {
         FSR | DITTO => {
+            // Free any cached DLSS feature immediately when switching to FSR/Ditto.
+            clear_cached_feature();
             let library = if upscaler == DITTO { crate::ffx::Library::Ditto } else { crate::ffx::Library::Amd };
             let (fsr, code) = crate::fsr::create(library, desc);
             (Some(fsr), code)
         }
-        _ => (None, FFX_OK),
+        _ => {
+            crate::fsr::clear_cache();
+            (None, FFX_OK)
+        }
     };
     let ctx = Context {
         flags: read(desc, 0x10),
@@ -973,7 +1010,15 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
         return FFX_PARAMETER;
     }
     // SAFETY: made by `create_context`; the title destroys it once.
-    drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
+    let mut ctx = unsafe { Box::from_raw(ctx.cast::<Context>()) };
+    if ctx.fsr.is_none()
+        && let Some(feature) = ctx.feature.get_mut().unwrap_or_else(|e| e.into_inner()).take()
+    {
+        feature.reset_next.store(true, Relaxed);
+        let replaced = CACHED_FEATURE.lock().unwrap_or_else(|e| e.into_inner()).replace(feature);
+        drop(replaced);
+    }
+    drop(ctx);
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
@@ -1121,22 +1166,7 @@ fn make_feature(
     }
     let map = Map { params, layout: ngx.layout };
     let quality = perf_quality(render[0] as f32 / output[0].max(1) as f32);
-    let mut flags = 0;
-    if ctx.flags & FFX_HDR != 0 {
-        flags |= DLSS_IS_HDR;
-    }
-    if ctx.flags & FFX_DISPLAY_RESOLUTION_MV == 0 {
-        flags |= DLSS_MV_LOW_RES;
-    }
-    if ctx.flags & FFX_MV_JITTERED != 0 {
-        flags |= DLSS_MV_JITTERED;
-    }
-    if ctx.flags & FFX_DEPTH_INVERTED != 0 {
-        flags |= DLSS_DEPTH_INVERTED;
-    }
-    if auto_exposure {
-        flags |= DLSS_AUTO_EXPOSURE;
-    }
+    let flags = ngx_create_flags(ctx.flags, auto_exposure);
     map.set_u32(c"CreationNodeMask", 1);
     map.set_u32(c"VisibilityNodeMask", 1);
     map.set_u32(c"Width", render[0]);
@@ -1184,7 +1214,15 @@ fn make_feature(
         flags = format_args!("{flags:#x}"),
         "DLSS: feature made"
     );
-    Some(Feature { handle: handle as usize, params: params as usize, render, output, auto_exposure })
+    Some(Feature {
+        handle: handle as usize,
+        params: params as usize,
+        render,
+        output,
+        ngx_flags: flags,
+        preset: ngx.preset,
+        reset_next: AtomicBool::new(false),
+    })
 }
 
 /// A title resource's host copy, made readable as a draw's shader view is
@@ -1342,36 +1380,61 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // NGX's creation records into the list (`make_feature`), failed or
         // not: the list's state is NGX's from then on.
         let mut made_here = false;
-        let (feature, old) = {
+        let feature = {
             let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
             // With no exposure texture the feature finds the exposure.
             let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
-            let fits = slot.as_ref().is_some_and(|f| {
+            let wanted_flags = ngx_create_flags(ctx.flags, auto_exposure);
+            let fits = |f: &Feature| {
                 f.output == upscale
                     && render[0] <= f.render[0]
                     && render[1] <= f.render[1]
-                    && (f.auto_exposure || !auto_exposure)
-            });
+                    && f.ngx_flags == wanted_flags
+                    && f.preset == ngx.preset
+            };
             let asked = (wanted_render, upscale, auto_exposure);
-            let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
-            if fits {
-                (slot.clone(), None)
-            } else if *refused == Some(asked) {
-                (None, slot.take())
+            if slot.as_ref().is_some_and(|f| fits(f)) {
+                slot.clone()
             } else {
-                made_here = true;
-                let made = {
-                    let _held = lock();
-                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure)
+                // Check the 1-slot reset cache before creating a brand-new NGX feature.
+                let adopted = {
+                    let mut cache = CACHED_FEATURE.lock().unwrap_or_else(|e| e.into_inner());
+                    if cache.as_ref().is_some_and(|f| fits(f)) {
+                        cache.take()
+                    } else {
+                        None
+                    }
                 };
-                *refused = made.is_none().then_some(asked);
-                let feature = made.map(Arc::new);
-                let old = std::mem::replace(&mut *slot, feature.clone());
-                (feature, old)
+                if let Some(cached) = adopted {
+                    let old = slot.replace(cached.clone());
+                    drop(slot);
+                    drop(old);
+                    Some(cached)
+                } else {
+                    let already_refused = *ctx.refused.lock().unwrap_or_else(|e| e.into_inner()) == Some(asked);
+                    let old_slot = slot.take();
+                    let old_cache = CACHED_FEATURE.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    drop(slot);
+                    // Release old feature(s) *before* allocating a new one to avoid a
+                    // transient 2x DLSS VRAM peak during resolution/settings changes.
+                    drop(old_slot);
+                    drop(old_cache);
+                    if already_refused {
+                        None
+                    } else {
+                        made_here = true;
+                        let made = {
+                            let _held = lock();
+                            make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure)
+                        };
+                        *ctx.refused.lock().unwrap_or_else(|e| e.into_inner()) = made.is_none().then_some(asked);
+                        let feature = made.map(Arc::new);
+                        *ctx.feature.lock().unwrap_or_else(|e| e.into_inner()) = feature.clone();
+                        feature
+                    }
+                }
             }
         };
-        // The context's share of a feature replaced goes outside the lock.
-        drop(old);
         let Some(feature) = feature else {
             if made_here {
                 // A failed creation may have set heaps, a root signature or
@@ -1380,6 +1443,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
+        let reset = reset || feature.reset_next.swap(false, Relaxed);
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         let result = {
             let _held = lock();
