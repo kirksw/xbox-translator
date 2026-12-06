@@ -560,10 +560,32 @@ impl Drop for Live {
     }
 }
 
+/// Seqlock-protected ring slot for lock-free reads of [`CHANGES_RING`].
+struct ChangeSlot {
+    seq: AtomicU64,
+    start: AtomicU64,
+    end: AtomicU64,
+}
+
+const _: () = assert!(LOG.is_power_of_two());
+
 /// Changes of the host copies buffer views find by address: a count, and
-/// the last [`LOG`] of them as (count after it, start, end).
+/// the last [`LOG`] of them in a lock-free seqlock ring buffer.
 static SEQ: AtomicU64 = AtomicU64::new(0);
-static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
+static CHANGES_WRITE: Mutex<()> = Mutex::new(());
+static CHANGES_RING: OnceLock<Box<[ChangeSlot]>> = OnceLock::new();
+
+fn changes_ring() -> &'static [ChangeSlot] {
+    CHANGES_RING.get_or_init(|| {
+        (0..LOG)
+            .map(|_| ChangeSlot {
+                seq: AtomicU64::new(0),
+                start: AtomicU64::new(0),
+                end: AtomicU64::new(0),
+            })
+            .collect()
+    })
+}
 
 /// The host copy that answers for addresses in `[start, end)` may be
 /// another from now on (`crate::shadow`): the staged buffer views there
@@ -576,14 +598,18 @@ pub(crate) fn changed(start: u64, end: u64) {
         return;
     }
     {
-        let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-        // Under the lock: the log's counts are in order. (After the change
-        // itself: a making that began after this count saw the change.)
-        let seq = SEQ.fetch_add(1, SeqCst) + 1;
-        if log.len() == LOG {
-            log.pop_front();
-        }
-        log.push_back((seq, start, end));
+        let _write = CHANGES_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+        let ring = changes_ring();
+        // Under the write lock: the log's counts are in order, and `SEQ` is
+        // published only after the slot is readable by lock-free readers.
+        let seq = SEQ.load(Relaxed) + 1;
+        let slot = &ring[(seq - 1) as usize & (LOG - 1)];
+        slot.seq.store((seq << 1) | 1, Relaxed);
+        std::sync::atomic::fence(Release);
+        slot.start.store(start, Relaxed);
+        slot.end.store(end, Relaxed);
+        slot.seq.store(seq << 1, Release);
+        SEQ.store(seq, SeqCst);
     }
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
@@ -693,11 +719,27 @@ pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
     if upto <= after {
         return Some(Vec::new());
     }
-    let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    if log.front().is_none_or(|c| c.0 > after + 1) {
+    let head = SEQ.load(Acquire);
+    if head < upto || head.saturating_sub(after) > LOG as u64 {
         return None;
     }
-    Some(log.iter().rev().skip_while(|c| c.0 > upto).take_while(|c| c.0 > after).map(|c| (c.1, c.2)).collect())
+    let ring = CHANGES_RING.get()?;
+    let mut out = Vec::with_capacity((upto - after) as usize);
+    for seq in (after + 1..=upto).rev() {
+        let slot = &ring[(seq - 1) as usize & (LOG - 1)];
+        let s1 = slot.seq.load(Acquire);
+        if s1 != (seq << 1) {
+            return None;
+        }
+        let a = slot.start.load(Relaxed);
+        let b = slot.end.load(Relaxed);
+        std::sync::atomic::fence(Acquire);
+        if slot.seq.load(Relaxed) != s1 {
+            return None;
+        }
+        out.push((a, b));
+    }
+    Some(out)
 }
 
 /// A buffer view's host copy as `super::host::buffer_copy` resolved it: the
@@ -713,8 +755,33 @@ pub(crate) type Answer<'a> = ((&'a Arc<crate::shadow::Shadow>, u64, u64), u64, (
 /// Whether a change told after `stamp` met `[start, end)`; true too if the
 /// log no longer has them all.
 pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
-    let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    log.front().is_some_and(|c| c.0 > stamp + 1) || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
+    let head = SEQ.load(SeqCst);
+    if head <= stamp {
+        return false;
+    }
+    if head - stamp > LOG as u64 {
+        return true;
+    }
+    let Some(ring) = CHANGES_RING.get() else {
+        return true;
+    };
+    for seq in (stamp + 1..=head).rev() {
+        let slot = &ring[(seq - 1) as usize & (LOG - 1)];
+        let s1 = slot.seq.load(Acquire);
+        if s1 != (seq << 1) {
+            return true;
+        }
+        let a = slot.start.load(Relaxed);
+        let b = slot.end.load(Relaxed);
+        std::sync::atomic::fence(Acquire);
+        if slot.seq.load(Relaxed) != s1 {
+            return true;
+        }
+        if a < end && start < b {
+            return true;
+        }
+    }
+    false
 }
 
 /// Hashes a record's two words; and the keys of the per-list maps

@@ -1299,18 +1299,37 @@ pub(crate) fn records_line(frames: f64) {
     );
 }
 
+/// Seqlock-protected ring slot for lock-free reads of [`ENDED_RING`].
+struct EndedSlot {
+    seq: std::sync::atomic::AtomicU64,
+    entry: std::sync::atomic::AtomicU32,
+}
+
 /// Table entries whose view a release ended ([`forget`]): the last
-/// [`ENDED_LOG`] of them as (count after it, entry), and in [`ENDED_COUNT`]
-/// how many there were. For what keeps, from one frame to the next, what a
-/// slot's view reads without a draw naming the slot (`crate::draw`'s pass
-/// over the buffer views shaders pick by index): it hears of a release
-/// here. A table's entry hears of it at once (`stage::forgot`).
-static ENDED: std::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
-    std::sync::Mutex::new(std::collections::VecDeque::new());
+/// [`ENDED_LOG`] of them in a lock-free seqlock ring buffer, and in
+/// [`ENDED_COUNT`] how many there were. For what keeps, from one frame to
+/// the next, what a slot's view reads without a draw naming the slot
+/// (`crate::draw`'s pass over the buffer views shaders pick by index): it
+/// hears of a release here. A table's entry hears of it at once
+/// (`stage::forgot`).
+static ENDED_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static ENDED_RING: std::sync::OnceLock<Box<[EndedSlot]>> = std::sync::OnceLock::new();
 static ENDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Entries [`ENDED`] keeps: after more releases than this between two asks,
-/// the asker is told that it does not have them all.
+/// Entries [`ENDED_RING`] keeps: after more releases than this between two
+/// asks, the asker is told that it does not have them all.
 const ENDED_LOG: usize = 1 << 16;
+const _: () = assert!(ENDED_LOG.is_power_of_two());
+
+fn ended_ring() -> &'static [EndedSlot] {
+    ENDED_RING.get_or_init(|| {
+        (0..ENDED_LOG)
+            .map(|_| EndedSlot {
+                seq: std::sync::atomic::AtomicU64::new(0),
+                entry: std::sync::atomic::AtomicU32::new(0),
+            })
+            .collect()
+    })
+}
 
 /// How many table entries releases have ended so far. A record read after
 /// this count names a view a later release ends only with a later count.
@@ -1321,14 +1340,30 @@ pub(crate) fn ended_count() -> u64 {
 /// The table entries whose views releases ended with counts in
 /// `(after, upto]`; `None` if the log no longer has them all.
 pub(crate) fn ended_in(after: u64, upto: u64) -> Option<Vec<u32>> {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
     if upto <= after {
         return Some(Vec::new());
     }
-    let log = ENDED.lock().unwrap_or_else(|e| e.into_inner());
-    if log.front().is_none_or(|e| e.0 > after + 1) {
+    let head = ENDED_COUNT.load(Acquire);
+    if head < upto || head.saturating_sub(after) > ENDED_LOG as u64 {
         return None;
     }
-    Some(log.iter().rev().skip_while(|e| e.0 > upto).take_while(|e| e.0 > after).map(|e| e.1).collect())
+    let ring = ENDED_RING.get()?;
+    let mut out = Vec::with_capacity((upto - after) as usize);
+    for seq in (after + 1..=upto).rev() {
+        let slot = &ring[(seq - 1) as usize & (ENDED_LOG - 1)];
+        let s1 = slot.seq.load(Acquire);
+        if s1 != (seq << 1) {
+            return None;
+        }
+        let entry = slot.entry.load(Relaxed);
+        std::sync::atomic::fence(Acquire);
+        if slot.seq.load(Relaxed) != s1 {
+            return None;
+        }
+        out.push(entry);
+    }
+    Some(out)
 }
 
 /// The table entry the record at `handle` names, if it names one: a view of
@@ -1354,7 +1389,8 @@ pub(crate) fn forget(resource: usize) {
     };
     // Under the views' lock, after the generation is changed: a record read
     // after a count names no view this release ended at or before it.
-    let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+    let _ended = ENDED_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let ring = ended_ring();
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -1368,11 +1404,14 @@ pub(crate) fn forget(resource: usize) {
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
-        if ended.len() == ENDED_LOG {
-            ended.pop_front();
-        }
-        // (The count is given under the log's lock: the log's are in order.)
-        ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
+        // (Published under the write lock in order, after the slot is readable.)
+        let seq = ENDED_COUNT.load(std::sync::atomic::Ordering::Relaxed) + 1;
+        let slot = &ring[(seq - 1) as usize & (ENDED_LOG - 1)];
+        slot.seq.store((seq << 1) | 1, std::sync::atomic::Ordering::Relaxed);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        slot.entry.store(i, std::sync::atomic::Ordering::Relaxed);
+        slot.seq.store(seq << 1, std::sync::atomic::Ordering::Release);
+        ENDED_COUNT.store(seq, std::sync::atomic::Ordering::SeqCst);
         // Under the lock: a staged view made of the entry after this asks
         // for its generation and finds the new one.
         stage::forgot(i, generation);

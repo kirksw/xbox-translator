@@ -321,25 +321,59 @@ impl HostList {
     /// submission ([`HostList::layouts_submitted`]); the list names the
     /// texture for the order between the host queues ([`Touch`]), as
     /// written where the entry says so.
-    pub(crate) fn stated(&self, resource: usize, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
-        if written && resource != 0 {
-            self.deferred().wrote.entry(resource).or_insert_with(|| copy.clone());
-            #[cfg(feature = "diagnostics")]
-            copy.note_list_write();
+    /// Per-list deduplicated barrier layout entries: each unique texture is
+    /// `Arc::clone`d once per list instead of once per barrier entry.
+    pub(crate) fn stated_batch<'a>(
+        &self,
+        items: impl ExactSizeIterator<Item = (usize, &'a std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32, bool)> + Clone,
+    ) {
+        if items.len() == 0 {
+            return;
         }
+        // Acquire each list mutex once for the whole barrier batch (sequentially,
+        // never nested, preserving the existing lock order).
+        let mut deferred = None;
+        for (resource, copy, _, _, written) in items.clone() {
+            if written && resource != 0 {
+                let d = deferred.get_or_insert_with(|| self.deferred());
+                d.wrote.entry(resource).or_insert_with(|| copy.clone());
+                #[cfg(feature = "diagnostics")]
+                copy.note_list_write();
+            }
+        }
+        drop(deferred);
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
+            for (_, copy, _, _, written) in items.clone() {
+                named
+                    .entry(std::sync::Arc::as_ptr(copy) as usize)
+                    .or_insert_with(|| Named::of(copy))
+                    .write |= written;
+            }
         }
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
+        {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let StatedEntries { copies, index, log } = &mut *entries;
+            log.reserve(items.len());
+            for (_, copy, sub, layout, _) in items {
+                let ptr = std::sync::Arc::as_ptr(copy) as usize;
+                let idx = *index.entry(ptr).or_insert_with(|| {
+                    let i = copies.len() as u32;
+                    copies.push(copy.clone());
+                    i
+                });
+                log.push((idx, sub, layout));
+            }
+        }
     }
 
     /// The list is submitted, in the title's order: its textures are in
     /// the layouts its barriers leave them in
     /// (`crate::resource::HostTexture::stated`).
     pub(super) fn layouts_submitted(&self) {
-        for (copy, sub, layout) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            copy.stated(*sub, *layout);
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        for &(idx, sub, layout) in &entries.log {
+            entries.copies[idx as usize].stated(sub, layout);
         }
     }
 
@@ -353,9 +387,13 @@ impl HostList {
             return None;
         }
         let mut layout = copy.layouts().first()?.1;
-        for (held, _sub, stated) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            if std::sync::Arc::ptr_eq(held, copy) {
-                layout = *stated;
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(&idx) = entries.index.get(&(std::sync::Arc::as_ptr(copy) as usize)) else {
+            return Some(layout);
+        };
+        for &(held, _sub, stated) in &entries.log {
+            if held == idx {
+                layout = stated;
             }
         }
         Some(layout)

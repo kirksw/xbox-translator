@@ -2159,6 +2159,23 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 8;
 
+/// Deduplicated per-list barrier layout entries: holds one `Arc<HostTexture>`
+/// per unique texture named in the list rather than cloning per barrier entry.
+#[derive(Default)]
+struct StatedEntries {
+    copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+    index: FastMap<usize, u32>,
+    log: Vec<(u32, [u32; 6], u32)>,
+}
+
+impl StatedEntries {
+    fn clear(&mut self) {
+        self.copies.clear();
+        self.index.clear();
+        self.log.clear();
+    }
+}
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
@@ -2188,7 +2205,7 @@ pub(crate) struct HostList {
     /// recorded order: host copy, subresource range, host layout. Applied
     /// to the textures when the list is submitted
     /// ([`HostList::layouts_submitted`]).
-    entries: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32)>>,
+    entries: Mutex<StatedEntries>,
     /// The textures of the layer's own that the list has out of their
     /// resting state now, each with the state it is in
     /// ([`HostList::own_use`]): back there before the list closes.
