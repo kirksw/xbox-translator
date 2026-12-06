@@ -31,17 +31,11 @@ pub(crate) fn wanted() -> bool {
     })
 }
 
-/// Whether thin command lists are active (`LARP_THIN=1` with a host GPU).
+/// Whether thin command lists are active (`LARP_THIN=1` with a host GPU and
+/// at least one spawned worker thread).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        wanted()
-            && crate::host::host().is_some()
-            && {
-                start();
-                true
-            }
-    })
+    *ON.get_or_init(|| wanted() && crate::host::host().is_some() && start())
 }
 
 /// Whether consecutive identical state-set calls are coalesced in `Front::put`
@@ -73,12 +67,15 @@ impl Drop for Front {
 }
 
 impl Front {
-    /// Abandons the current recording if it was never submitted.
+    /// Abandons the current recording if it was never submitted, waiting for
+    /// any in-flight worker chunk to finish before returning so the title may
+    /// safely release objects referenced by earlier packets in this list.
     pub(super) fn leave(&mut self) {
         if let Some(recording) = self.recording.take()
             && !self.submitted
         {
             recording.abandoned.store(true, Release);
+            recording.caught_up();
         }
         free_untranslated_uploads(&self.words);
         self.words.clear();
@@ -354,7 +351,7 @@ fn back_list(kind: u32) -> This {
     list
 }
 
-fn start() {
+fn start() -> bool {
     let default_threads = std::thread::available_parallelism()
         .map(|n| (n.get() / 2).clamp(2, 8))
         .unwrap_or(4);
@@ -363,6 +360,7 @@ fn start() {
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(default_threads)
         .clamp(1, 32);
+    let mut spawned = 0usize;
     for i in 0..threads {
         let worker = move || {
             crate::host::frame_thread();
@@ -381,14 +379,20 @@ fn start() {
                 }
             }
         };
-        if let Err(e) = std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name(format!("larp-thin-{i}"))
             .spawn(worker)
         {
-            tracing::warn!(error = %e, "thin command lists: worker thread failed to spawn");
+            Ok(_) => spawned += 1,
+            Err(e) => tracing::warn!(error = %e, "thin command lists: worker thread failed to spawn"),
         }
     }
-    tracing::info!(threads, "thin command lists: started worker pool (LARP_THIN=1)");
+    if spawned == 0 {
+        tracing::warn!("thin command lists: no worker threads spawned; falling back to direct recording");
+        return false;
+    }
+    tracing::info!(threads = spawned, "thin command lists: started worker pool (LARP_THIN=1)");
+    true
 }
 
 /// Closes any unclosed thin lists in `lists`, marks them submitted, waits for
@@ -530,31 +534,33 @@ const OP_SYNC_CACHE: u64 = 51;
 const OP_SYNC_WAIT: u64 = 52;
 
 /// Pure state-set opcodes where consecutive identical calls are idempotent.
+/// Table binds with a fresh transient-fill layout (`args[2] != 0`) and root
+/// SRV binds with a captured root size (`args[2] != 0`) are excluded because
+/// each carries distinct recording-thread metadata.
 #[inline]
-fn is_idempotent_state(op: u64) -> bool {
-    matches!(
-        op,
+fn is_idempotent_state(op: u64, args: &[u64]) -> bool {
+    match op {
         OP_TOPOLOGY
-            | OP_STENCIL_REF
-            | OP_DEPTH_BOUNDS
-            | OP_SET_PIPELINE
-            | OP_QUAD_MASK
-            | OP_COMPUTE_TABLE
-            | OP_GRAPHICS_TABLE
-            | OP_COMPUTE_CONSTANT
-            | OP_GRAPHICS_CONSTANT
-            | OP_COMPUTE_VIEW
-            | OP_GRAPHICS_VIEW
-            | OP_COMPUTE_SRV
-            | OP_GRAPHICS_SRV
-            | OP_COMPUTE_UAV
-            | OP_GRAPHICS_UAV
-    )
+        | OP_STENCIL_REF
+        | OP_DEPTH_BOUNDS
+        | OP_SET_PIPELINE
+        | OP_QUAD_MASK
+        | OP_COMPUTE_CONSTANT
+        | OP_GRAPHICS_CONSTANT
+        | OP_COMPUTE_VIEW
+        | OP_GRAPHICS_VIEW
+        | OP_COMPUTE_UAV
+        | OP_GRAPHICS_UAV => true,
+        OP_COMPUTE_TABLE | OP_GRAPHICS_TABLE | OP_COMPUTE_SRV | OP_GRAPHICS_SRV => {
+            args.get(2).copied().unwrap_or(0) == 0
+        }
+        _ => false,
+    }
 }
 
 #[inline]
 fn repeats(words: &[u64], last: Option<usize>, op: u64, args: &[u64]) -> bool {
-    if !is_idempotent_state(op) {
+    if !is_idempotent_state(op, args) {
         return false;
     }
     let Some(at) = last else { return false };
@@ -704,17 +710,18 @@ extern "system" fn thin_copy_texture_region(
         return;
     }
     let boxed = !source_box.is_null();
+    // SAFETY: `dst` and `src` are non-null title `CopyLocation` pointers;
+    // `CopyLocation::encode` reads only active initialized fields.
+    let (dst_w, src_w) = unsafe { (CopyLocation::encode(dst), CopyLocation::encode(src)) };
+    let mut args = [0u64; 12];
+    args[0] = u64::from(x) | (u64::from(y) << 32);
+    args[1] = u64::from(z) | (u64::from(boxed) << 32);
+    args[2..7].copy_from_slice(&dst_w);
+    args[7..12].copy_from_slice(&src_w);
     front(this).put_with(
         OP_COPY_TEXTURE_REGION,
-        &[
-            u64::from(x) | (u64::from(y) << 32),
-            u64::from(z) | (u64::from(boxed) << 32),
-        ],
-        &[
-            bytes_of(dst, 1),
-            bytes_of(src, 1),
-            bytes_of(source_box, usize::from(boxed)),
-        ],
+        &args,
+        &[bytes_of(source_box, usize::from(boxed))],
     );
 }
 
@@ -828,11 +835,13 @@ extern "system" fn thin_heaps(this: This, count: u32, items: *const This) {
 }
 
 extern "system" fn thin_compute_table(this: This, slot: u32, handle: u64) {
-    front(this).put(OP_COMPUTE_TABLE, &[u64::from(slot), handle]);
+    let layout = crate::tablefill::noted(handle).unwrap_or(0);
+    front(this).put(OP_COMPUTE_TABLE, &[u64::from(slot), handle, layout]);
 }
 
 extern "system" fn thin_graphics_table(this: This, slot: u32, handle: u64) {
-    front(this).put(OP_GRAPHICS_TABLE, &[u64::from(slot), handle]);
+    let layout = crate::tablefill::noted(handle).unwrap_or(0);
+    front(this).put(OP_GRAPHICS_TABLE, &[u64::from(slot), handle, layout]);
 }
 
 extern "system" fn thin_compute_constant(this: This, slot: u32, value: u32, offset: u32) {
@@ -875,11 +884,13 @@ extern "system" fn thin_graphics_view(this: This, slot: u32, address: u64) {
 }
 
 extern "system" fn thin_compute_srv(this: This, slot: u32, address: u64) {
-    front(this).put(OP_COMPUTE_SRV, &[u64::from(slot), address]);
+    let size = crate::rootsize::take_for_thin(true, address).unwrap_or(0);
+    front(this).put(OP_COMPUTE_SRV, &[u64::from(slot), address, size]);
 }
 
 extern "system" fn thin_graphics_srv(this: This, slot: u32, address: u64) {
-    front(this).put(OP_GRAPHICS_SRV, &[u64::from(slot), address]);
+    let size = crate::rootsize::take_for_thin(false, address).unwrap_or(0);
+    front(this).put(OP_GRAPHICS_SRV, &[u64::from(slot), address, size]);
 }
 
 extern "system" fn thin_compute_uav(this: This, slot: u32, address: u64) {
@@ -1149,15 +1160,14 @@ fn translate(list: This, stream: &[u64], abandoned: impl Fn() -> bool) -> bool {
                 let y = (w[0] >> 32) as u32;
                 let z = w[1] as u32;
                 let boxed = (w[1] >> 32) != 0;
-                let loc_words = size_of::<CopyLocation>().div_ceil(8);
-                let dst: *const CopyLocation = at(w, 2, 1);
-                let src: *const CopyLocation = at(w, 2 + loc_words, 1);
+                let dst = CopyLocation::decode(&w[2..7]);
+                let src = CopyLocation::decode(&w[7..12]);
                 let sbox: *const [u32; 6] = if boxed {
-                    at(w, 2 + 2 * loc_words, 1)
+                    at(w, 12, 1)
                 } else {
                     std::ptr::null()
                 };
-                super::copy_texture_region(list, dst, x, y, z, src, sbox);
+                super::copy_texture_region(list, &raw const dst, x, y, z, &raw const src, sbox);
             }
             OP_COPY_RESOURCE => super::copy_resource(list, w[0] as This, w[1] as This),
             OP_COPY_MEMORY => super::copy_memory(list, w[0], w[1], w[2], w[3] as u32),
@@ -1202,8 +1212,18 @@ fn translate(list: This, stream: &[u64], abandoned: impl Fn() -> bool) -> bool {
                 }
             }
             OP_HEAPS => state::heaps(list, w[0] as u32, at(w, 1, w[0] as usize)),
-            OP_COMPUTE_TABLE => state::compute_table(list, w[0] as u32, w[1]),
-            OP_GRAPHICS_TABLE => state::graphics_table(list, w[0] as u32, w[1]),
+            OP_COMPUTE_TABLE => {
+                if w[2] != 0 {
+                    crate::tablefill::restore_note(w[1], w[2]);
+                }
+                state::compute_table(list, w[0] as u32, w[1]);
+            }
+            OP_GRAPHICS_TABLE => {
+                if w[2] != 0 {
+                    crate::tablefill::restore_note(w[1], w[2]);
+                }
+                state::graphics_table(list, w[0] as u32, w[1]);
+            }
             OP_COMPUTE_CONSTANT => state::compute_constant(list, w[0] as u32, w[1] as u32, (w[0] >> 32) as u32),
             OP_GRAPHICS_CONSTANT => state::graphics_constant(list, w[0] as u32, w[1] as u32, (w[0] >> 32) as u32),
             OP_COMPUTE_CONSTANTS => {
@@ -1214,8 +1234,18 @@ fn translate(list: This, stream: &[u64], abandoned: impl Fn() -> bool) -> bool {
             }
             OP_COMPUTE_VIEW => state::compute_view(list, w[0] as u32, w[1]),
             OP_GRAPHICS_VIEW => state::graphics_view(list, w[0] as u32, w[1]),
-            OP_COMPUTE_SRV => state::compute_srv(list, w[0] as u32, w[1]),
-            OP_GRAPHICS_SRV => state::graphics_srv(list, w[0] as u32, w[1]),
+            OP_COMPUTE_SRV => {
+                if w[2] != 0 {
+                    crate::rootsize::restore_for_thin(true, w[1], w[2]);
+                }
+                state::compute_srv(list, w[0] as u32, w[1]);
+            }
+            OP_GRAPHICS_SRV => {
+                if w[2] != 0 {
+                    crate::rootsize::restore_for_thin(false, w[1], w[2]);
+                }
+                state::graphics_srv(list, w[0] as u32, w[1]);
+            }
             OP_COMPUTE_UAV => state::compute_uav(list, w[0] as u32, w[1]),
             OP_GRAPHICS_UAV => state::graphics_uav(list, w[0] as u32, w[1]),
             OP_INDEX_BUFFER => state::index_buffer(list, at(w, 1, w[0] as usize)),

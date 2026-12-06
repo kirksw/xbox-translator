@@ -201,6 +201,32 @@ pub(crate) fn bound(compute: bool, uav: bool, slot: u32, address: u64) -> Option
     size
 }
 
+/// Captures the calling title thread's pending root-SRV size note for
+/// `address` during thin command-list recording (`LARP_THIN=1`), without
+/// triggering diagnostic bind tallies until replay.
+pub(crate) fn take_for_thin(compute: bool, address: u64) -> Option<u64> {
+    if !HOOKED.load(Relaxed) || address == 0 {
+        return None;
+    }
+    SET.with(|set| {
+        let entry = &set[usize::from(compute)];
+        let (at, size, frame) = entry.get();
+        (at == address && size > 0 && crate::frame::current().saturating_sub(frame) <= 1).then(|| {
+            entry.set((0, 0, 0));
+            size
+        })
+    })
+}
+
+/// Restores a captured root-SRV size note on a thin-list translator worker
+/// thread right before replaying `state::*_srv` (`LARP_THIN=1`).
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn restore_for_thin(compute: bool, address: u64, size: u64) {
+    SET.with(|set| {
+        set[usize::from(compute)].set((address, size, crate::frame::current()));
+    });
+}
+
 /// Diagnostics: a bind as [`bound`] answered it, counted.
 #[cfg(feature = "diagnostics")]
 fn tally_bind(compute: bool, uav: bool, slot: u32, address: u64, size: Option<u64>) {

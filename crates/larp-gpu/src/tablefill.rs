@@ -104,6 +104,13 @@ pub(crate) fn noted(table: u64) -> Option<u64> {
     })
 }
 
+/// Restores a transient-table fill note on a thin-list translator worker
+/// thread right before replaying a table bind (`LARP_THIN=1`).
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn restore_note(table: u64, layout: u64) {
+    NOTE.set((table, layout));
+}
+
 /// What describes `table`, bound with no fill of the calling thread's
 /// before it: the persistent table at that address, else nothing.
 pub(crate) fn unfilled(table: u64) -> Described {

@@ -236,7 +236,7 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// (`crate::list::detach_parts`): the waits of a part, then its host
 /// lists. [`release_held`] runs the queue's line as far as the values are
 /// there, now and whenever a submission has run.
-fn submit_cut(this: This, lists: &[This]) {
+fn submit_cut(this: This, lists: &[This], title_lists: &[This]) {
     let Some(host) = crate::host::host() else {
         return;
     };
@@ -285,7 +285,9 @@ fn submit_cut(this: This, lists: &[This]) {
     // An upscaler dispatch among them is the one the next present's frame
     // generation goes by, whether its list runs now or is held at a wait:
     // the present runs what the queues still hold before it shows anything.
-    crate::dlssfg::submitted(lists);
+    // Keyed by the title's command-list pointers (`title_lists`) so thin
+    // command lists (`LARP_THIN=1`) match the pointer recorded in `dlss`/`fsr`.
+    crate::dlssfg::submitted(title_lists);
     if first < lists.len() {
         let parts = crate::list::detach_parts(&lists[first..]);
         static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -556,7 +558,7 @@ const PRESENT_GATE_GRACE: std::time::Duration = std::time::Duration::from_millis
 /// forcing. If the presenting queue is empty, only forces other waiting queues
 /// that have made zero progress since the previous present (Darner's
 /// `release_at_present` rule), allowing cross-frame waits to complete cleanly.
-fn release_held_at_present(this: This, late: bool) {
+fn release_held_at_present(this: This, _late: bool) {
     if crate::perf_flags::opt_async_reset() {
         if WAITING_LEN.load(Ordering::Acquire) == 0 {
             if let Some(map) = lock(&AT_PRESENT).as_mut() {
@@ -573,9 +575,10 @@ fn release_held_at_present(this: This, late: bool) {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
     let guard = releasing(Releaser::Present);
     RECHECK.store(false, Ordering::SeqCst);
-    if late {
-        drain_held(false);
-    }
+    // Always run a normal non-forced pass after consuming `RECHECK` so a
+    // speculative rescan that saw `RELEASING` busy is never dropped (even when
+    // `late == false`, e.g. under `LARP_GPU_TIMING`).
+    drain_held(false);
     // If the presenting queue itself stands at an unmet `Held::Value` (CPU
     // gate word), wait briefly for the title's CPU write-back job to store it
     // instead of immediately forcing the frame's graphics lists ahead of it.
@@ -799,16 +802,16 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
-        let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        let title_lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         let (_thin_recordings, thin_backs);
         let lists = if crate::list::thin::on() {
-            let (recs, backs) = crate::list::thin::finish_submitted(lists);
+            let (recs, backs) = crate::list::thin::finish_submitted(title_lists);
             _thin_recordings = recs;
             thin_backs = backs;
             thin_backs.as_slice()
         } else {
             _thin_recordings = Vec::new();
-            lists
+            title_lists
         };
         larp_tracy::title_thread_name("title: submits");
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
@@ -819,7 +822,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             lists.iter().flat_map(|&l| crate::list::host_parts(l)),
         );
         if !this.is_null() {
-            submit_cut(this, lists);
+            submit_cut(this, lists, title_lists);
             return;
         }
         let kept = hold(this, || {

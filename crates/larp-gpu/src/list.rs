@@ -148,11 +148,24 @@ const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
 /// Runs `f` with the host list and draw state of a title list, if there
-/// is a host GPU.
+/// is a host GPU. For thin command lists (`LARP_THIN=1`), flushes and waits
+/// for worker translation to catch up so upscalers (DLSS/FSR) record onto the
+/// backing list in exact command order.
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     if this.is_null() {
         return;
     }
+    // SAFETY: the title passes one of our lists; first field is the vtable.
+    let table = unsafe { this.cast::<*const ()>().read() };
+    let this = if table == THIN_FUNCTIONS.0.as_ptr().cast() || table == NEWER_THIN_FUNCTIONS.0.as_ptr().cast() {
+        let back = thin::flush_and_back(this);
+        if back.is_null() {
+            return;
+        }
+        back
+    } else {
+        this
+    };
     let ptr = this.cast_mut().cast::<List>();
     // SAFETY: the title passes one of our lists; a command list is recorded
     // by one thread at a time and `host` / `state` are disjoint fields.
@@ -1414,6 +1427,66 @@ pub(crate) struct CopyLocation {
     resource: This,
     kind: u32,
     footprint: crate::resource::PlacedFootprint,
+}
+
+impl CopyLocation {
+    /// Encodes only the active fields of `ptr` into 5 `u64` words without
+    /// reading ABI padding or inactive union bytes.
+    pub(super) unsafe fn encode(ptr: *const CopyLocation) -> [u64; 5] {
+        // SAFETY: caller guarantees `ptr` is a valid `CopyLocation`.
+        unsafe {
+            let resource = std::ptr::addr_of!((*ptr).resource).read() as u64;
+            let kind = std::ptr::addr_of!((*ptr).kind).read();
+            let fp = std::ptr::addr_of!((*ptr).footprint);
+            if kind == 0 {
+                // Subresource index: only the leading `u32` of `footprint` is active.
+                let sub = fp.cast::<u32>().read();
+                [resource, u64::from(kind), u64::from(sub), 0, 0]
+            } else {
+                let offset = std::ptr::addr_of!((*fp).offset).read();
+                let format = std::ptr::addr_of!((*fp).format).read();
+                let width = std::ptr::addr_of!((*fp).width).read();
+                let height = std::ptr::addr_of!((*fp).height).read();
+                let depth = std::ptr::addr_of!((*fp).depth).read();
+                let row_pitch = std::ptr::addr_of!((*fp).row_pitch).read();
+                [
+                    resource,
+                    u64::from(kind) | (u64::from(format) << 32),
+                    offset,
+                    u64::from(width) | (u64::from(height) << 32),
+                    u64::from(depth) | (u64::from(row_pitch) << 32),
+                ]
+            }
+        }
+    }
+
+    /// Reconstructs a fully initialized `CopyLocation` from words produced by
+    /// [`Self::encode`].
+    #[cfg_attr(test, allow(dead_code))]
+    pub(super) fn decode(w: &[u64]) -> CopyLocation {
+        let resource = w[0] as This;
+        let kind = w[1] as u32;
+        let footprint = if kind == 0 {
+            crate::resource::PlacedFootprint {
+                offset: u64::from(w[2] as u32),
+                format: 0,
+                width: 0,
+                height: 0,
+                depth: 0,
+                row_pitch: 0,
+            }
+        } else {
+            crate::resource::PlacedFootprint {
+                offset: w[2],
+                format: (w[1] >> 32) as u32,
+                width: w[3] as u32,
+                height: (w[3] >> 32) as u32,
+                depth: w[4] as u32,
+                row_pitch: (w[4] >> 32) as u32,
+            }
+        };
+        CopyLocation { resource, kind, footprint }
+    }
 }
 
 /// Texture to texture on the GPU; buffer to texture through an upload

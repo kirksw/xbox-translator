@@ -1350,15 +1350,56 @@ pub(crate) fn pack_groups(count: u32, groups: *const u8, out: &mut Vec<u8>) -> u
         };
         let payload_len = elem_size * (g.count as usize);
         let header: [u32; 4] = [g.kind, g.count, payload_len as u32, u32::from(valid)];
-        // SAFETY: plain `[u32; 4]` header bytes.
+        // SAFETY: plain `[u32; 4]` header bytes (all initialized).
         let header_bytes = unsafe {
             std::slice::from_raw_parts(header.as_ptr().cast::<u8>(), size_of_val(&header))
         };
         out.extend_from_slice(header_bytes);
         if payload_len > 0 {
-            // SAFETY: `g.records` points to `g.count` valid records of `elem_size`.
-            let payload = unsafe { std::slice::from_raw_parts(g.records, payload_len) };
-            out.extend_from_slice(payload);
+            match g.kind {
+                GROUP_BUFFER => {
+                    // Copy initialized fields of each `BufferRecord` explicitly.
+                    let records = unsafe {
+                        std::slice::from_raw_parts(g.records.cast::<BufferRecord>(), g.count as usize)
+                    };
+                    for r in records {
+                        let clean = BufferRecord {
+                            sync: r.sync,
+                            access: r.access,
+                            resource: r.resource,
+                            offset: r.offset,
+                            size: r.size,
+                        };
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts((&raw const clean).cast::<u8>(), size_of::<BufferRecord>())
+                        };
+                        out.extend_from_slice(bytes);
+                    }
+                }
+                GROUP_TEXTURE => {
+                    // Copy initialized fields of each `TextureRecord` with `_pad: 0`
+                    // so we never read potentially uninitialized trailing padding.
+                    let records = unsafe {
+                        std::slice::from_raw_parts(g.records.cast::<TextureRecord>(), g.count as usize)
+                    };
+                    for r in records {
+                        let clean = TextureRecord {
+                            sync: r.sync,
+                            access: r.access,
+                            layout: r.layout,
+                            resource: r.resource,
+                            sub: r.sub,
+                            flags: r.flags,
+                            _pad: 0,
+                        };
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts((&raw const clean).cast::<u8>(), size_of::<TextureRecord>())
+                        };
+                        out.extend_from_slice(bytes);
+                    }
+                }
+                _ => {}
+            }
             let pad = (8 - (payload_len & 7)) & 7;
             out.resize(out.len() + pad, 0);
         }
