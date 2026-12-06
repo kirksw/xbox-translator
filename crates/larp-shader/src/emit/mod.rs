@@ -198,6 +198,28 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
 }
 
+/// Which programs get [`bitcode`]'s sink (`Module::sink`): reads of constant
+/// buffers, and of buffers and images along write-free paths, moved down to
+/// the block that first needs them, so the host holds fewer values at once.
+/// `LARP_SHADER_SINK`: unset or `3` mesh and pixel programs, `1` mesh programs
+/// only, `0` none, `2` every program. Part of the translation (the shader cache
+/// keys on it).
+pub fn shader_sink() -> u8 {
+    static SINK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *SINK.get_or_init(|| parse_shader_sink(std::env::var("LARP_SHADER_SINK").ok().as_deref()))
+}
+
+/// `LARP_SHADER_SINK`'s value; mesh and pixel programs when it is unset or
+/// unreadable.
+fn parse_shader_sink(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("0") => 0,
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 3,
+    }
+}
+
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or
 /// unreadable.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
