@@ -843,11 +843,36 @@ fn submit_worker() {
         };
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match op {
             QueuedOp::Execute { queue, recordings } => {
-                let backs = crate::list::thin::wait_recordings(&recordings);
-                // `dlssfg::submitted(title_lists)` was already called
-                // synchronously in `execute()` before the title could reuse
-                // those front-list pointers.
-                execute_now(queue as This, &backs, &[]);
+                // Stream already-translated leading prefixes to the GPU in
+                // exact FIFO order instead of blocking the entire batch on a
+                // trailing list that is still translating on `larp-thin-*`.
+                let mut i = 0usize;
+                let mut backs = Vec::with_capacity(recordings.len());
+                while i < recordings.len() {
+                    backs.clear();
+                    {
+                        let _zone = larp_tracy::zone!("thin: wait for list translation");
+                        recordings[i].wait();
+                    }
+                    let back = recordings[i].back();
+                    if !back.is_null() {
+                        backs.push(back);
+                    }
+                    i += 1;
+                    while i < recordings.len() && recordings[i].done() {
+                        let back = recordings[i].back();
+                        if !back.is_null() {
+                            backs.push(back);
+                        }
+                        i += 1;
+                    }
+                    if !backs.is_empty() {
+                        // `dlssfg::submitted(title_lists)` was already called
+                        // synchronously in `execute()` before the title could
+                        // reuse those front-list pointers.
+                        execute_now(queue as This, &backs, &[]);
+                    }
+                }
                 drop(recordings);
             }
             QueuedOp::Signal { queue, fence, value } => {

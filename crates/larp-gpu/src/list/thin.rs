@@ -229,10 +229,26 @@ impl Recording {
         }
     }
 
-    /// Blocks until `OP_CLOSE` has been translated on the backing list.
+    /// Whether `OP_CLOSE` has been translated on the backing list.
+    pub(crate) fn done(&self) -> bool {
+        self.done.load(Acquire)
+    }
+
+    /// Blocks until `OP_CLOSE` has been translated on the backing list, moving
+    /// this recording to the front of [`READY`] if it is still queued behind
+    /// later waves' chunks.
     pub(crate) fn wait(&self) {
         if self.done.load(Acquire) {
             return;
+        }
+        {
+            let mut ready = held(&READY);
+            if let Some(pos) = ready.iter().position(|r| std::ptr::eq(Arc::as_ptr(r), self))
+                && pos > 0
+                && let Some(rec) = ready.remove(pos)
+            {
+                ready.push_front(rec);
+            }
         }
         let mut inner = held(&self.inner);
         while !self.done.load(Acquire) {
