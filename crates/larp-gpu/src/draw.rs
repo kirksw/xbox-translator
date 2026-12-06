@@ -1192,9 +1192,9 @@ struct SlotTable {
 }
 
 /// Max capacity kept per vector inside a [`Built`] across list resets.
-const BUILT_KEEP_BYTES: usize = 4 << 10;
+const BUILT_KEEP_BYTES: usize = 16 << 10;
 /// Max recycled [`Built`] boxes kept per idle [`State`].
-const BUILT_POOL_MOST: usize = 8;
+const BUILT_POOL_MOST: usize = 64;
 
 fn reuse_built_vec<T>(v: &mut Vec<T>) {
     if v.capacity().saturating_mul(std::mem::size_of::<T>()) > BUILT_KEEP_BYTES {
@@ -2017,10 +2017,6 @@ struct Picks {
     /// The heap's published pass state (its host heap's, shared), so
     /// switching the fast bind off can let go of what it holds.
     published: Option<std::sync::Arc<crate::descriptor::host::HeapPass>>,
-    /// Raw pointer to the owning title `Heap` for early non-publishing
-    /// pre-passes at frame origin (`prepass_heaps`), cleared synchronously
-    /// under `HEAP_PICKS` in `Heap::drop` before any field of `Heap` drops.
-    heap_ptr: usize,
     /// Counts every change of `spans`' copies or ranges.
     span_gen: u64,
     /// With the fast bind: the last set published, made at `span_gen`.
@@ -2611,87 +2607,6 @@ pub(crate) fn forget_heap_picks(id: u64) {
     let gone = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|kept| kept.remove(&id));
     drop(gone);
     crate::host::forget_heap_spans(id);
-}
-
-/// Title `Heap` at `heap_ptr` is about to drop: synchronously clear any
-/// early-prepass reference under `HEAP_PICKS` before `Heap::memory` or
-/// `Heap::host` is dropped.
-pub(crate) fn unregister_early_heap(heap_ptr: usize) {
-    let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = kept.as_mut() {
-        for picks in map.values_mut() {
-            if picks.heap_ptr == heap_ptr {
-                picks.heap_ptr = 0;
-            }
-        }
-    }
-}
-
-static HEAP_PREPASS_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static HEAP_PREPASS: std::sync::OnceLock<std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>> =
-    std::sync::OnceLock::new();
-
-fn heappass_channel() -> &'static std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)> {
-    HEAP_PREPASS.get_or_init(|| {
-        let pair = std::sync::Arc::new((std::sync::Mutex::new(0u64), std::sync::Condvar::new()));
-        let worker_pair = pair.clone();
-        let _ = std::thread::Builder::new()
-            .name("larp-heappass".into())
-            .spawn(move || heappass_worker(worker_pair));
-        pair
-    })
-}
-
-fn heappass_worker(pair: std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>) {
-    let (lock, cv) = &*pair;
-    let mut last_frame = 0u64;
-    loop {
-        let frame = {
-            let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while *pending <= last_frame {
-                pending = cv.wait(pending).unwrap_or_else(|e| e.into_inner());
-            }
-            *pending
-        };
-        last_frame = frame;
-        let fast_bind = crate::perf_flags::opt_fast_bind();
-        let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(map) = kept.as_mut() else { continue };
-        for picks in map.values_mut() {
-            let ptr = picks.heap_ptr;
-            if ptr == 0 {
-                continue;
-            }
-            if picks.published.as_ref().is_some_and(|p| p.done(frame).is_some()) {
-                continue;
-            }
-            // SAFETY: `ptr` is cleared synchronously under `HEAP_PICKS` in
-            // `Heap::drop` before `Heap::memory` or `Heap::host` drops.
-            let heap = unsafe { &*(ptr as *const crate::descriptor::Heap) };
-            let Some(host) = heap.host() else { continue };
-            let _zone = larp_tracy::zone_fine!("draw: early heap pass");
-            // Non-publishing: updates `picks` and mirrors dirty slots ahead of
-            // Wave 1, leaving `published.done(frame)` unset so the first
-            // recorder still runs the authoritative delta pass and publishes.
-            let _ = heap_pass(heap, host, picks, fast_bind);
-        }
-    }
-}
-
-/// Signals the `larp-heappass` helper thread at frame origin (`frame.rs`) to
-/// run a non-publishing pre-pass over active view heaps before recording
-/// threads reach `SLOT_STRIDES`. Non-blocking on the origin thread.
-pub(crate) fn prepass_heaps(frame: u64) {
-    if !HEAP_PREPASS_ACTIVE.load(Ordering::Relaxed) || !crate::perf_flags::opt_fast_bind() {
-        return;
-    }
-    let (lock, cv) = &**heappass_channel();
-    if let Ok(mut pending) = lock.try_lock()
-        && frame > *pending
-    {
-        *pending = frame;
-        cv.notify_one();
-    }
 }
 
 /// `ranges` in order, those that meet joined.
@@ -4833,8 +4748,6 @@ impl State {
                         if picks.published.is_none() {
                             picks.published = Some(published.clone());
                         }
-                        picks.heap_ptr = std::ptr::from_ref(heap) as usize;
-                        HEAP_PREPASS_ACTIVE.store(true, Ordering::Relaxed);
                         let spans = heap_pass(heap, host, picks, fast_bind);
                         // Published before the lock is let go: a recorder
                         // that waited on it finds the pass complete.
@@ -7339,6 +7252,7 @@ impl State {
             None
         };
         if let Some(r) = cacheable_rec
+            && self.seen.repeat_moved == stage::moved()
             && let Some(hit) = self.seen.repeat_get(r)
             && self.seen.named.test(hit.n as usize)
         {
@@ -7437,12 +7351,17 @@ impl State {
                         }
                     }
                     let texture = crate::descriptor::host::is_texture_view(taken.view());
+                    // Only cache non-newly-made table/placed-table hits: a newly
+                    // made `take_entry_of` result may have been retired for one-use
+                    // only if its range changed during creation.
                     if self.mode.fast_stand
+                        && !taken.made
                         && let Some(n) = n
                         && ((r.table_key().is_some()
                             && matches!(taken.found, Found::Table | Found::Carried))
                             || (r.is_placed() && matches!(taken.found, Found::Table)))
                     {
+                        self.seen.sync_repeat(heap_key, stage::moved());
                         self.seen.repeat_put(
                             &r,
                             index,
