@@ -72,8 +72,11 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then): known once the host is made, as it is now.
-        hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+        // for them then) and the mesh LocalSize=32 folding mode.
+        hash.update(&[
+            u8::from(larp_shader::emit::host_uses_wave32()),
+            larp_shader::emit::mesh_ls32() as u8,
+        ]);
         // And whether the host supports SM 6.2 native 16-bit shader ops.
         hash.update(&[u8::from(larp_shader::emit::host_native16())]);
         // So are the switches a translation reads: without them here a
