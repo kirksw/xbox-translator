@@ -223,6 +223,48 @@ pub fn mesh_ls32() -> MeshLs32 {
     *MODE.get_or_init(|| parse_mesh_ls32(std::env::var("LARP_MESH_LS32").ok().as_deref()))
 }
 
+fn parse_bool_switch(value: Option<&str>, default: bool) -> bool {
+    match value.map(str::trim) {
+        Some(v)
+            if v.eq_ignore_ascii_case("0")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("no") =>
+        {
+            false
+        }
+        Some(v)
+            if v.eq_ignore_ascii_case("1")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes") =>
+        {
+            true
+        }
+        _ => default,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_W32_BARRIER_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_W32_BARRIER_OPT` (opt-in, default off / `0`; `1`/`on`/`true`/`yes` enables):
+/// compiler-level Wave32 dead `barrier(9)` and redundant LDS synchronization
+/// elimination (same-constant full-word `ds_write` and identical returnless
+/// commutative atomic run coalescing in `lds_left_out`, two-value
+/// `exchange_halves_two` batching, and uniform `v_readfirstlane_b32` elision).
+/// Keyed in the shader cache (`crate::SWITCHES` and `shader_cache::build`).
+pub fn w32_barrier_opt() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_W32_BARRIER_OPT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_switch(std::env::var("LARP_W32_BARRIER_OPT").ok().as_deref(), false))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
@@ -1242,4 +1284,36 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod w32_switch_tests {
+    use super::*;
+
+    #[test]
+    fn w32_barrier_opt_defaults_off_and_honors_enable_values() {
+        assert!(!parse_bool_switch(None, false));
+        assert!(!parse_bool_switch(Some(""), false));
+        assert!(!parse_bool_switch(Some("0"), false));
+        assert!(!parse_bool_switch(Some("off"), false));
+        assert!(!parse_bool_switch(Some("FALSE"), false));
+        assert!(!parse_bool_switch(Some(" no "), false));
+        assert!(!parse_bool_switch(Some("invalid"), false));
+        assert!(parse_bool_switch(Some("1"), false));
+        assert!(parse_bool_switch(Some("on"), false));
+        assert!(parse_bool_switch(Some("TRUE"), false));
+        assert!(parse_bool_switch(Some(" yes "), false));
+
+        struct Reset(Option<bool>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_W32_BARRIER_OPT.set(self.0);
+            }
+        }
+        let _guard = Reset(TEST_W32_BARRIER_OPT.get());
+        TEST_W32_BARRIER_OPT.set(Some(false));
+        assert!(!w32_barrier_opt());
+        TEST_W32_BARRIER_OPT.set(Some(true));
+        assert!(w32_barrier_opt());
+    }
 }

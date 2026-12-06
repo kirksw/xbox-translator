@@ -76,6 +76,7 @@ fn build() -> &'static [u8; 32] {
         hash.update(&[
             u8::from(larp_shader::emit::host_uses_wave32()),
             larp_shader::emit::mesh_ls32() as u8,
+            u8::from(larp_shader::emit::w32_barrier_opt()),
         ]);
         // And whether the host supports SM 6.2 native 16-bit shader ops.
         hash.update(&[u8::from(larp_shader::emit::host_native16())]);
