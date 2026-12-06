@@ -493,6 +493,11 @@ pub(crate) struct State {
     /// `opt_fast_views`, not in diagnostics builds, whose read accounting
     /// wants every ask).
     last_indirect_refresh: [Option<((u64, u64), u64, u64, u64)>; 2],
+    /// Last non-fed indirect arguments (0) / count (1) host copy `(stage_seq,
+    /// frame, address, len, shadow)`, taken out and put back across
+    /// `execute_indirect` so repeated indirect draws for the exact same range
+    /// pay zero `Arc` clones/drops (disabled under `diagnostics`).
+    last_indirect_shadow: [Option<(u64, u64, u64, u64, std::sync::Arc<crate::shadow::Shadow>)>; 2],
     /// The block of scratch memory table lists are packed into, four bytes
     /// a word ([`TableScratch`]; `opt_fast_stand`).
     table_scratch: Option<TableScratch>,
@@ -583,6 +588,7 @@ struct Mode {
     fast_bind: bool,
     fast_stand: bool,
     fast_views: bool,
+    fast_draw: bool,
 }
 
 /// Cached Root UAV binding for `State::bind`'s dirty-bitmask fast path.
@@ -939,6 +945,7 @@ impl State {
         self.input_copies.clear();
         self.input_copies_need_used_by = false;
         self.last_indirect_refresh = [None; 2];
+        self.last_indirect_shadow = [None, None];
         // The staged slots its lists named may be given back.
         self.live.end();
         if self.tables_gone && self.dynamic.is_empty() {
@@ -1058,6 +1065,12 @@ struct Built {
     /// slot of the table.
     owed: u32,
     owing: Vec<u64>,
+    /// Conservative summary of whether any entry in `entries` has
+    /// `Lasts::Counts` or `Lasts::Opening` (maintained in `owe()` and
+    /// `stand()` so `stage_lists` can skip `stand()` when `counts` only moved
+    /// on a category this table does not contain).
+    has_lasts_counts: bool,
+    has_lasts_opening: bool,
     /// By slot of the table, its entry's place in `entries` plus one (0: the
     /// layout names none there).
     at: Vec<u16>,
@@ -1185,6 +1198,8 @@ impl Built {
         self.prior = false;
         self.layout_valid = false;
         self.owed = 0;
+        self.has_lasts_counts = false;
+        self.has_lasts_opening = false;
         reuse_built_vec(&mut self.entries);
         reuse_built_vec(&mut self.owing);
         reuse_built_vec(&mut self.at);
@@ -1658,15 +1673,22 @@ fn table_constants<'a>(
     // it as the list's read of that memory.
     // (Borrowed from the memo: the in-heap answer takes no count on the
     // copy; the bound one below takes its own.)
-    if crate::heapfeed::holds(address, u64::from(size))
-        && let Some(shadow) = memo.find_ref(address, u64::from(size), Asker::Constants)
-        && shadow.fed()
-    {
+    let fed_shadow: Option<&std::sync::Arc<crate::shadow::Shadow>> =
+        if crate::perf_flags::opt_fast_draw() && !cfg!(feature = "diagnostics") {
+            crate::heapfeed::copy_holding(address, u64::from(size))
+        } else if crate::heapfeed::holds(address, u64::from(size)) {
+            memo.find_ref(address, u64::from(size), Asker::Constants).filter(|s| s.fed())
+        } else {
+            None
+        };
+    if let Some(shadow) = fed_shadow {
         if let Some(units) = host.heap_view(address, size) {
             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
-            crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
-            drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
+            {
+                crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+                drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
+            }
             return Some(Constants::InHeap(units));
         }
         // No heap view: on 256 bytes with the view's room, bound in the card
@@ -1773,11 +1795,6 @@ static DRAWN: AtomicU64 = AtomicU64::new(0);
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
     DRAWN.load(Ordering::Relaxed)
-}
-
-#[inline]
-fn count_drawn() {
-    DRAWN.fetch_add(1, Ordering::Relaxed);
 }
 
 /// The draws traced since the last present (diagnostics builds, with
@@ -2835,6 +2852,7 @@ impl State {
             input_copies,
             input_copies_need_used_by,
             last_indirect_refresh,
+            last_indirect_shadow,
             table_scratch,
             has_bufobj_root,
             bufobj_classified,
@@ -2927,6 +2945,7 @@ impl State {
         input_copies.reuse();
         *input_copies_need_used_by = false;
         *last_indirect_refresh = [None; 2];
+        *last_indirect_shadow = [None, None];
         *table_scratch = None;
         *has_bufobj_root = [false; 2];
         *bufobj_classified = [false; 2];
@@ -2955,6 +2974,7 @@ impl State {
             fast_bind: crate::perf_flags::opt_fast_bind(),
             fast_stand: crate::perf_flags::opt_fast_stand(),
             fast_views: crate::perf_flags::opt_fast_views(),
+            fast_draw: crate::perf_flags::opt_fast_draw(),
         };
         // (The switches before the generation: a switch seen changed has
         // its generation seen too, `experiments::write_flag`.)
@@ -3824,6 +3844,7 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        let _setup_zone = larp_tracy::zone_fine!("bind: setup (pso, rootsig, heaps)");
         // One sample of the switches for the whole bind (the operation's,
         // inside one that sampled them, [`State::mode_pinned`]).
         let mode = if self.mode_pinned { self.mode } else { self.sample_modes() };
@@ -3914,12 +3935,13 @@ impl State {
         // where no root bound here is a buffer object's copy (classified so
         // by a whole bind with the filter on), the roots stand.
         let fast_stand = mode.fast_stand;
+        let fast_draw = mode.fast_draw;
         let bufobj_filter = fast_bind && fast_stand;
         let last = self.last_bind_epoch[bp];
         let opened_only = last != epoch && (last.0, last.1, last.2, last.4) == (epoch.0, epoch.1, epoch.2, epoch.4);
         let opened_stands =
             bufobj_filter && opened_only && self.bufobj_classified[bp] && !self.has_bufobj_root[bp];
-        if !fast_bind || self.last_bind_pso[bp] != pso_raw || (last != epoch && !opened_stands) {
+        if !fast_bind || (!fast_draw && self.last_bind_pso[bp] != pso_raw) || (last != epoch && !opened_stands) {
             self.dirty_roots[bp] = !0;
             self.cached_uavs[bp].clear();
         }
@@ -3928,6 +3950,9 @@ impl State {
         let reclassify = dirty_mask == !0;
         let mut uploaded_seen = false;
         let mut keep_dirty: u64 = 0;
+        let mut bound_mask: u64 = 0;
+        let mut stage_begun = false;
+        drop(_setup_zone);
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
@@ -3960,7 +3985,7 @@ impl State {
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
-                match self.table_lists(list, t, plan, compute, &mut made) {
+                match self.table_lists(list, t, plan, compute, &mut made, &mut stage_begun) {
                     Some(view) => Some(view),
                     None => {
                         made.clear();
@@ -4004,6 +4029,7 @@ impl State {
                 None
             };
             if let Some((param, dwords)) = stage.user_data {
+                let _ud_zone = larp_tracy::zone_fine!("bind: user_data + constants");
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
                 values.resize(dwords as usize, 0);
@@ -4042,7 +4068,9 @@ impl State {
             self.scratch.made = made;
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
-            for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
+            {
+                let _roots_zone = larp_tracy::zone_fine!("bind: root cbvs + srvs");
+                for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     if srv && slot == larp_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
@@ -4126,6 +4154,14 @@ impl State {
                         if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
                             return false;
                         }
+                        if slot < 64 {
+                            bound_mask |= 1u64 << slot;
+                            // Unaligned root SRVs depend on the stage's `plan.biased(slot)` flag,
+                            // so keep them dirty across PSO switches.
+                            if fast_draw && (address & 15) != 0 {
+                                keep_dirty |= 1u64 << slot;
+                            }
+                        }
                         #[cfg(feature = "diagnostics")]
                         crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
                         continue;
@@ -4148,13 +4184,18 @@ impl State {
                         }
                         continue;
                     };
-                    if card_copy && slot < 64 {
-                        keep_dirty |= 1u64 << slot;
+                    if slot < 64 {
+                        bound_mask |= 1u64 << slot;
+                        if card_copy {
+                            keep_dirty |= 1u64 << slot;
+                        }
                     }
                     // SAFETY: an open list; the address is in live memory.
                     unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
                 }
             }
+            }
+            let _uav_zone = (!stage.root_uavs.is_empty()).then(|| larp_tracy::zone_fine!("bind: root uavs"));
             for &(slot, param) in &stage.root_uavs {
                 if crate::rt::is_positions_slot(slot) {
                     // Ours: the positions' pool, or the instance array of the top level bound
@@ -4221,6 +4262,7 @@ impl State {
                     self.has_bufobj_root[bp] = true;
                 }
                 if fast_bind && slot < 64 {
+                    bound_mask |= 1u64 << slot;
                     if let Some(existing) = self.cached_uavs[bp].iter_mut().find(|c| c.slot == slot && c.param == param) {
                         existing.shadow = bound_uav;
                     } else {
@@ -4240,7 +4282,11 @@ impl State {
             // change leaves the next draw dirty for revalidation.
             self.last_bind_epoch[bp] = epoch;
             self.last_bind_pso[bp] = pso_raw;
-            self.dirty_roots[bp] = keep_dirty;
+            self.dirty_roots[bp] = if fast_draw {
+                (dirty_mask & !bound_mask) | keep_dirty
+            } else {
+                keep_dirty
+            };
         }
         // Classified anew only by a whole bind with the filter on; with it
         // off, a later turn on classifies again first.
@@ -5612,7 +5658,7 @@ impl State {
                     self.cells_after(list, cells);
                     #[cfg(feature = "diagnostics")]
                     self.note_views(list, false, None);
-                    count_drawn();
+                    DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }
                 Err(_) => false,
@@ -5718,6 +5764,7 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
+        stage_begun: &mut bool,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -5729,7 +5776,7 @@ impl State {
         words.clear();
         starts.clear();
         let lists = (&mut words, &mut starts, &mut selected);
-        let handle = self.stage_lists(list, t, plan, compute, made, lists);
+        let handle = self.stage_lists(list, t, plan, compute, made, stage_begun, lists);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
@@ -5763,8 +5810,10 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
+        stage_begun: &mut bool,
         (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        let _sl_zone = larp_tracy::zone_fine!("bind: stage_lists");
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         let Some(heap) = (match self.heaps[0] {
@@ -5789,23 +5838,24 @@ impl State {
         };
         // Live from here, before any look at a staged view
         // (`crate::descriptor::stage::Live`): what the lists name and made
-        // readable stands while the state stays live.
-        let live = self.live.begin();
-        self.seen.begin(list, live);
-        // The counts the lists stand under, before any record's slot is
-        // loaded: a count that moves after this is found moved at the next
-        // bind.
-        let now = {
-            let moved = crate::descriptor::stage::moved();
-            self.seen.refreshes_now(list);
-            self.seen.textures_now(list);
-            self.seen.objects_now();
-            Counts {
-                moved,
-                buffers: self.seen.buffers_emptied,
-                textures: self.seen.textures_emptied,
-                objects: self.seen.objects_emptied,
-            }
+        // readable stands while the state stays live. With `opt_fast_draw`,
+        // `live.begin()` / `seen.begin()` run once per `bind()`, while
+        // invalidation counters are still resampled per stage so any work
+        // recorded by an earlier stage is observed immediately.
+        if !self.mode.fast_draw || !*stage_begun {
+            let live = self.live.begin();
+            self.seen.begin(list, live);
+            *stage_begun = true;
+        }
+        let moved = crate::descriptor::stage::moved();
+        self.seen.refreshes_now(list);
+        self.seen.textures_now(list);
+        self.seen.objects_now();
+        let now = Counts {
+            moved,
+            buffers: self.seen.buffers_emptied,
+            textures: self.seen.textures_emptied,
+            objects: self.seen.objects_emptied,
         };
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
@@ -5870,22 +5920,51 @@ impl State {
                 &selected[..]
             };
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
-            // A list that stands under the counts now with nothing owed
-            // (what `stand` would find, after the same counts above): not
-            // lent out and walked, only counted as `stand` counts it.
+            // A list that stands under the counts now with nothing owed for
+            // this stage's reads: not lent out and walked, only counted as
+            // `stand` counts it. With `opt_fast_draw`, also stands when
+            // `counts` only moved on a `Lasts` category this table does not
+            // contain, or when `owed > 0` only on entries this stage does not
+            // read.
+            let fast_draw = self.mode.fast_draw;
             let standing = fast_stand && {
                 let writes = match described {
                     Described::Persistent(i) => crate::tablefill::writes(i),
                     _ => 0,
                 };
-                self.built_get(compute, at)
-                    .is_some_and(|b| self.stands(b, list, heap_key, writes) && b.counts == now && b.owed == 0)
+                self.built_get(compute, at).is_some_and(|b| {
+                    if !self.stands(b, list, heap_key, writes) {
+                        return false;
+                    }
+                    if b.counts == now {
+                        b.owed == 0 || (fast_draw && !b.owes_any(&reads))
+                    } else if fast_draw && b.counts.moved == now.moved {
+                        let emptied = (b.counts.buffers, b.counts.textures) != (now.buffers, now.textures);
+                        let opened = b.counts.objects != now.objects;
+                        (!emptied || !b.has_lasts_counts)
+                            && (!opened || !b.has_lasts_opening)
+                            && !b.owes_any(&reads)
+                    } else {
+                        false
+                    }
+                })
             };
             if standing {
-                self.built_mut(compute, at).found.clear();
+                let b = self.built_mut(compute, at);
+                if (b.counts.buffers, b.counts.textures) != (now.buffers, now.textures) {
+                    crate::tablefill::add(crate::tablefill::N::Emptied, 1);
+                }
+                if b.counts.objects != now.objects {
+                    crate::tablefill::add(crate::tablefill::N::Opened, 1);
+                }
+                b.counts = now;
+                b.found.clear();
                 crate::tablefill::add(crate::tablefill::N::Found, 1);
-                crate::tablefill::add(crate::tablefill::N::Skipped, 1);
+                if b.owed == 0 {
+                    crate::tablefill::add(crate::tablefill::N::Skipped, 1);
+                }
             } else {
+                let _stand_zone = larp_tracy::zone_fine!("bind: stand (miss)");
                 let lent = self.lent.take().unwrap_or_default();
                 let mut built = std::mem::replace(self.built_mut(compute, at), lent);
                 let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
@@ -6290,6 +6369,10 @@ impl State {
                     Some(old) if carries(old) => {
                         #[cfg(feature = "diagnostics")]
                         self.carry_checked(list, title(k), host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes);
+                        if self.mode.fast_draw && in_place && !emptied && !opened {
+                            carried += 1;
+                            continue;
+                        }
                         let new_e = match Lasts::of(old) {
                             Lasts::Counts if emptied => old | OWED,
                             Lasts::Opening if opened => old | OWED,
@@ -6327,8 +6410,21 @@ impl State {
                     }
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
+                let staged_rec = if self.mode.fast_draw {
+                    snap.and_then(crate::descriptor::staged_record_from)
+                } else {
+                    None
+                };
                 let found_bytes = match snap {
-                    Some(words) => bytes_word_from(list, host, crate::descriptor::staged_record_from(words)),
+                    Some(words) => bytes_word_from(
+                        list,
+                        host,
+                        if self.mode.fast_draw {
+                            staged_rec
+                        } else {
+                            crate::descriptor::staged_record_from(words)
+                        },
+                    ),
                     None => title(k).and_then(|_| bytes_word(list, host, handle(k))),
                 };
                 let (entry, is_bytes) = match found_bytes {
@@ -6339,7 +6435,19 @@ impl State {
                         (Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }, true)
                     }
                     None => (
-                        self.list_entry_read(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept, snap)?,
+                        self.list_entry_read(
+                            list,
+                            title(k),
+                            host,
+                            heap_key,
+                            staged_here,
+                            handle(k),
+                            entry_kind(e),
+                            reads.has(k),
+                            kept,
+                            snap,
+                            if self.mode.fast_draw && snap.is_some() { Some(staged_rec) } else { None },
+                        )?,
                         false,
                     ),
                 };
@@ -6359,6 +6467,11 @@ impl State {
                 let new_e = flagged(walked(e, &entry), entry.word, is_bytes);
                 if built.entries[i] != new_e {
                     built.entries[i] = new_e;
+                }
+                match entry.lasts {
+                    Lasts::Counts => built.has_lasts_counts = true,
+                    Lasts::Opening => built.has_lasts_opening = true,
+                    Lasts::List => {}
                 }
                 if fast_from_before && ((prev_entry ^ new_e) & OWED != 0) {
                     if new_e & OWED != 0 {
@@ -6485,6 +6598,11 @@ impl State {
             worked += 1;
             if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e)) {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
+                match lasts {
+                    Lasts::Counts => built.has_lasts_counts = true,
+                    Lasts::Opening => built.has_lasts_opening = true,
+                    Lasts::List => {}
+                }
                 built.owed -= 1;
                 built.owing[k as usize / 64] &= !(1 << (k % 64));
             }
@@ -6803,7 +6921,7 @@ impl State {
         read: bool,
         kept: Option<(Own, u32)>,
     ) -> Option<Entry> {
-        self.list_entry_read(list, title, host, heap_key, staged_here, handle, kind, read, kept, None)
+        self.list_entry_read(list, title, host, heap_key, staged_here, handle, kind, read, kept, None, None)
     }
 
     /// [`State::list_entry`]; `snap`: the record's eight words read once
@@ -6821,6 +6939,7 @@ impl State {
         read: bool,
         kept: Option<(Own, u32)>,
         snap: Option<[u32; 8]>,
+        decoded_snap: Option<Option<crate::descriptor::Record>>,
     ) -> Option<Entry> {
         use crate::descriptor::stage::{self, Found, Got};
         #[cfg(feature = "diagnostics")]
@@ -6849,9 +6968,12 @@ impl State {
             count(null_kind);
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
         }
-        let record = match snap {
-            Some(words) => crate::descriptor::staged_record_from(words),
-            None => crate::descriptor::staged_record(handle),
+        let record = match decoded_snap {
+            Some(rec) => rec,
+            None => match snap {
+                Some(words) => crate::descriptor::staged_record_from(words),
+                None => crate::descriptor::staged_record(handle),
+            },
         };
         // (With the switch on, what the quick look found of a carried slot
         // is kept for the take below, in the same live scope.)
@@ -7328,7 +7450,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            count_drawn();
+            DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         self.queried(list, ran);
         if !ran {
@@ -7616,7 +7738,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            count_drawn();
+            DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         self.queried(list, ran);
         if !ran {
@@ -7715,18 +7837,71 @@ impl State {
             return false;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
-        let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
-            why("arguments outside title buffers");
-            return false;
-        };
-        let counter = match count {
-            Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
-                Some(s) => Some((s, at)),
-                None => {
-                    why("count outside title buffers");
-                    return false;
+        let fast_indirect = mode.fast_draw && !cfg!(feature = "diagnostics");
+        let stage_seq = if fast_indirect { crate::descriptor::stage::seq() } else { 0 };
+        let frame = if fast_indirect { crate::frame::current() } else { 0 };
+        let mut args_slot = None;
+        let args: &std::sync::Arc<crate::shadow::Shadow> = if fast_indirect
+            && let Some(fed) = crate::heapfeed::copy_holding(arguments, len)
+        {
+            fed
+        } else {
+            let slot = if fast_indirect {
+                match self.last_indirect_shadow[0].take_if(|(seq, fr, a, l, _)| {
+                    *seq == stage_seq && *fr == frame && *a == arguments && *l == len
+                }) {
+                    Some(entry) => {
+                        entry.4.used_again();
+                        Some(entry)
+                    }
+                    None => self.memo.find(arguments, len, Asker::Indirect).map(|sh| {
+                        (stage_seq, frame, arguments, len, sh)
+                    }),
                 }
-            },
+            } else {
+                self.memo.find(arguments, len, Asker::Indirect).map(|sh| (0, 0, 0, 0, sh))
+            };
+            let Some(slot) = slot else {
+                why("arguments outside title buffers");
+                return false;
+            };
+            &args_slot.insert(slot).4
+        };
+        let mut counter_slot = None;
+        let counter: Option<(&std::sync::Arc<crate::shadow::Shadow>, u64)> = match count {
+            Some(at) => {
+                if fast_indirect
+                    && let Some(fed) = crate::heapfeed::copy_holding(at, 4)
+                {
+                    Some((fed, at))
+                } else {
+                    let found = if fast_indirect {
+                        match self.last_indirect_shadow[1].take_if(|(seq, fr, a, l, _)| {
+                            *seq == stage_seq && *fr == frame && *a == at && *l == 4
+                        }) {
+                            Some(entry) => {
+                                entry.4.used_again();
+                                Some(entry)
+                            }
+                            None => self.memo.find(at, 4, Asker::Indirect).map(|sh| {
+                                (stage_seq, frame, at, 4, sh)
+                            }),
+                        }
+                    } else {
+                        self.memo.find(at, 4, Asker::Indirect).map(|sh| (0, 0, 0, 0, sh))
+                    };
+                    match found {
+                        Some(entry) => Some((&counter_slot.insert(entry).4, at)),
+                        None => {
+                            if fast_indirect && let Some(slot) = args_slot {
+                                self.last_indirect_shadow[0] = Some(slot);
+                            }
+                            why("count outside title buffers");
+                            return false;
+                        }
+                    }
+                }
+            }
             None => None,
         };
         let fast_bind = mode.fast_bind;
@@ -7770,16 +7945,16 @@ impl State {
         let (owned_bounded, at): (Option<ID3D12Resource>, u64) = {
             if mode.fast_views && !cfg!(feature = "diagnostics") {
                 self.indirect_refresh(list, 0, &args, arguments, len);
-                if let Some((s, at)) = &counter {
-                    self.indirect_refresh(list, 1, s, *at, 4);
+                if let Some((s, at)) = counter {
+                    self.indirect_refresh(list, 1, s, at, 4);
                 }
             } else {
                 // (The repeat entries are the fast branch's: a refresh run
                 // here is not among them.)
                 self.last_indirect_refresh = [None; 2];
                 args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
-                if let Some((s, at)) = &counter {
-                    s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
+                if let Some((s, at)) = counter {
+                    s.refresh(list, at, 4, Ask::sized(Who::Indirect, 4));
                 }
             }
             // The title's own record is executed where it is, in its host
@@ -7906,10 +8081,18 @@ impl State {
         self.cells_after(list, cells);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
+        if fast_indirect {
+            if let Some(slot) = args_slot {
+                self.last_indirect_shadow[0] = Some(slot);
+            }
+            if let Some(entry) = counter_slot {
+                self.last_indirect_shadow[1] = Some(entry);
+            }
+        }
         if kind == DISPATCH {
             count_dispatched();
         } else {
-            count_drawn();
+            DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         true
     }
@@ -8201,18 +8384,39 @@ fn walked(entry: u32, found: &Entry) -> u32 {
 }
 
 impl Built {
-    /// Sets `owed` and `owing` by the entries that are [`OWED`].
+    /// Sets `owed`, `owing`, and `has_lasts_*` by the entries in `self.entries`.
     fn owe(&mut self) {
         self.owing.clear();
         self.owing.resize(self.words.len().div_ceil(64), 0);
         self.owed = 0;
+        self.has_lasts_counts = false;
+        self.has_lasts_opening = false;
         for &e in &self.entries {
+            match Lasts::of(e) {
+                Lasts::Counts => self.has_lasts_counts = true,
+                Lasts::Opening => self.has_lasts_opening = true,
+                Lasts::List => {}
+            }
             if e & OWED != 0 {
                 let k = (e & crate::tablefill::INDEX) as usize;
                 self.owing[k / 64] |= 1 << (k % 64);
                 self.owed += 1;
             }
         }
+    }
+
+    /// Whether any entry that `reads` accesses is currently marked `OWED`.
+    #[inline]
+    fn owes_any(&self, reads: &Reads<'_>) -> bool {
+        if self.owed == 0 {
+            return false;
+        }
+        for at in 0..self.owing.len().min(reads.bits.len()) {
+            if (self.owing[at] & reads.bits[at]) != 0 {
+                return true;
+            }
+        }
+        reads.picks.iter().any(|&k| !reads.names(k) && self.owes(k))
     }
 
     /// Whether the entry at slot `k` of the table is owed.

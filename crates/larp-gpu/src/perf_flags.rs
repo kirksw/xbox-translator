@@ -142,3 +142,13 @@ pub(crate) fn opt_fast_views() -> bool {
         "lock-free note_buffer bitmap + mirror_written + fast ExecuteIndirect/copy",
     )
 }
+
+#[inline]
+pub(crate) fn opt_fast_draw() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_FAST_DRAW",
+        "P13 stand fast-path, single decode, per-bind hoist, and PSO-switch root caching",
+    )
+}
