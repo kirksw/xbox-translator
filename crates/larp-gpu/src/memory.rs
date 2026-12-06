@@ -86,8 +86,12 @@ struct Memory {
     frame: u64,
     /// The frame now, for `Numbered::used`.
     now: u64,
-    /// Pages asked for this frame that are not the title's memory.
+    /// Pages asked for that are not the title's memory (retained across frames
+    /// to avoid per-frame `VirtualQuery` syscalls on float root constants;
+    /// cleared periodically and bypassed on GPU fault reports).
     refused: std::collections::HashSet<u64>,
+    /// The frame `refused` was last cleared.
+    refused_cleared: u64,
 }
 
 /// A numbered copy.
@@ -215,6 +219,7 @@ impl Memory {
             frame: u64::MAX,
             now: crate::frame::current(),
             refused: Default::default(),
+            refused_cleared: 0,
         })
     }
 
@@ -287,19 +292,21 @@ impl Memory {
                 // for: a structure is more than 64 KiB.
                 // shortcut: a page of a title buffer inside this one that
                 // has a copy of its own is given this copy too.
-                let mut pages = Vec::new();
+                let mut new_pages: Vec<(u64, u32)> = Vec::new();
                 let (first, len) = {
                     let (first, len) = shadow.span();
                     section.map_or((first, len), |(at, n)| (first + at, n))
                 };
                 let mut at = first.next_multiple_of(PAGE);
                 while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
-                    if self.entry(at / PAGE).0 == 0 {
-                        self.fill(at / PAGE, n as u32 + 1, (at - first) as u32);
-                        pages.push((at / PAGE) as u32);
+                    let p = at / PAGE;
+                    if self.entry(p).0 == 0 {
+                        new_pages.push((p, (at - first) as u32));
                     }
                     at += PAGE;
                 }
+                self.fill_batch(&new_pages, n as u32 + 1);
+                let pages: Vec<u32> = new_pages.into_iter().map(|(p, _)| p as u32).collect();
                 self.copies[n] = Some(Numbered {
                     shadow: shadow.clone(),
                     id: self.handed,
@@ -347,18 +354,55 @@ impl Memory {
         }
     }
 
-    /// Empties directory entry `page`: the number first, so that a shader
-    /// that sees no number reads no offset.
-    fn empty(&mut self, page: u64) {
-        let at = page as usize * 2;
-        self.entries[at] = 0;
-        self.entries[at + 1] = 0;
-        // SAFETY: inside the directory's mapping.
+    /// Fills a batch of directory entries with copy number `n`: writes all
+    /// offsets first, issues a single `SeqCst` fence, then publishes all copy
+    /// numbers (1 fence per section instead of up to 4,096 per-page fences).
+    fn fill_batch(&mut self, pages: &[(u64, u32)], n: u32) {
+        if pages.is_empty() {
+            return;
+        }
+        // SAFETY: all pages are validated `< MEMORY_PAGES - 1`, inside the
+        // directory's mapping.
         unsafe {
-            let entry = self.directory.1.add(at);
-            entry.write_volatile(0);
+            for &(page, offset) in pages {
+                let at = page as usize * 2;
+                self.entries[at + 1] = offset;
+                self.directory.1.add(at + 1).write_volatile(offset);
+            }
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-            entry.add(1).write_volatile(0);
+            for &(page, _) in pages {
+                let at = page as usize * 2;
+                self.entries[at] = n;
+                self.directory.1.add(at).write_volatile(n);
+            }
+        }
+    }
+
+    /// Empties a batch of directory entries belonging to copy number `n`:
+    /// clears all numbers first, issues a single `SeqCst` fence, then clears
+    /// all offsets.
+    fn empty_batch(&mut self, pages: &[u32], expected: u32) {
+        let mut cleared_any = false;
+        // SAFETY: pages were populated by `fill`/`fill_batch` inside the mapping.
+        unsafe {
+            for &page in pages {
+                let at = page as usize * 2;
+                if self.entries[at] == expected {
+                    self.entries[at] = 0;
+                    self.directory.1.add(at).write_volatile(0);
+                    cleared_any = true;
+                }
+            }
+            if cleared_any {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                for &page in pages {
+                    let at = page as usize * 2;
+                    if self.entries[at] == 0 && self.entries[at + 1] != 0 {
+                        self.entries[at + 1] = 0;
+                        self.directory.1.add(at + 1).write_volatile(0);
+                    }
+                }
+            }
         }
     }
 
@@ -394,11 +438,7 @@ impl Memory {
         let Some(c) = self.copies.get_mut(n).and_then(Option::take) else {
             return;
         };
-        for &page in &c.pages {
-            if self.entry(u64::from(page)).0 == n as u32 + 1 {
-                self.empty(u64::from(page));
-            }
-        }
+        self.empty_batch(&c.pages, n as u32 + 1);
         self.by_shadow.remove(&c.key());
         self.free.push(n as u32);
         GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -432,6 +472,8 @@ impl Memory {
             }
         }
         for page in pages {
+            // A real GPU fault always re-checks whether the page became committed.
+            self.refused.remove(&u64::from(page));
             let _ = self.map(u64::from(page) * PAGE);
         }
     }
@@ -562,130 +604,125 @@ pub(crate) fn ready(
     constants: &[u32],
     writes: bool,
 ) -> Option<Ready> {
-    let mut guard = memory();
-    if guard.is_none() {
-        *guard = Memory::new();
-    }
-    let m = guard.as_mut()?;
     let frame = crate::frame::current();
-    m.now = frame;
-    if m.frame != frame {
-        m.frame = frame;
-        m.refused.clear();
-        m.take_faults();
-    }
-    for &address in addresses {
-        m.name(address);
-    }
-    // A title address in two constants (low dword, then bits 32 to 39), or
-    // in one in 256-byte units. A constant that only looks like one names
-    // memory nothing reads; one that is not the title's memory is refused.
-    for (i, &c) in constants.iter().enumerate() {
-        if let Some(&high) = constants.get(i + 1)
-            && (1..=0xFF).contains(&high)
-            && c >= 0x1_0000
-        {
-            m.name(u64::from(c) | u64::from(high) << 32);
+    let mut to_refresh: Vec<(Arc<Shadow>, u64, u64)> = Vec::new();
+    let mut to_write: Vec<(Arc<Shadow>, u64, u64)> = Vec::new();
+    let (directory_gpu, faults_gpu, base, keep_buffers) = {
+        let mut guard = memory();
+        if guard.is_none() {
+            *guard = Memory::new();
         }
-        if c >= 0x0100_0000 {
-            m.name(u64::from(c) << 8);
-        }
-    }
-    let key = std::ptr::from_ref(heap) as usize;
-    if !m.heaps.contains_key(&key) {
-        // Held for the heap's life: not given back with a list's slots.
-        let base = heap.dynamic(COPIES + 1)?;
-        heap.null_raw_uav_at(base);
-        m.heaps.insert(key, HeapRun { base, shown: Vec::new(), handed: 0 });
-    }
-    let (handed, copies) = (m.handed, &m.copies);
-    let run = m.heaps.get_mut(&key)?;
-    if run.handed != handed {
-        // Slots of numbers handed out (or given back) since: the copy that
-        // has the number now, or the null view.
-        run.shown.resize(copies.len(), 0);
-        for (n, c) in copies.iter().enumerate() {
-            let id = c.as_ref().map_or(0, |c| c.id);
-            if run.shown[n] == id {
-                continue;
+        let m = guard.as_mut()?;
+        m.now = frame;
+        if m.frame != frame {
+            m.frame = frame;
+            // Retain `refused` across frames so float root constants don't trigger
+            // 2x `VirtualQuery` syscalls every frame; periodically prune/refresh it.
+            if frame.saturating_sub(m.refused_cleared) >= 64 || m.refused.len() > 16_384 {
+                m.refused.clear();
+                m.refused_cleared = frame;
             }
-            match c {
-                Some(c) => {
-                    let (_, len) = c.span();
-                    let at = c.section.map_or(0, |s| s.0);
-                    heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
+            m.take_faults();
+        }
+        for &address in addresses {
+            m.name(address);
+        }
+        // A title address in two constants (low dword, then bits 32 to 39), or
+        // in one in 256-byte units. A constant that only looks like one names
+        // memory nothing reads; one that is not the title's memory is refused.
+        for (i, &c) in constants.iter().enumerate() {
+            if let Some(&high) = constants.get(i + 1)
+                && (1..=0xFF).contains(&high)
+                && c >= 0x1_0000
+            {
+                m.name(u64::from(c) | u64::from(high) << 32);
+            }
+            if c >= 0x0100_0000 {
+                m.name(u64::from(c) << 8);
+            }
+        }
+        let key = std::ptr::from_ref(heap) as usize;
+        if !m.heaps.contains_key(&key) {
+            // Held for the heap's life: not given back with a list's slots.
+            let base = heap.dynamic(COPIES + 1)?;
+            heap.null_raw_uav_at(base);
+            m.heaps.insert(key, HeapRun { base, shown: Vec::new(), handed: 0 });
+        }
+        let (handed, copies) = (m.handed, &m.copies);
+        let run = m.heaps.get_mut(&key)?;
+        if run.handed != handed {
+            // Slots of numbers handed out (or given back) since: the copy that
+            // has the number now, or the null view.
+            run.shown.resize(copies.len(), 0);
+            for (n, c) in copies.iter().enumerate() {
+                let id = c.as_ref().map_or(0, |c| c.id);
+                if run.shown[n] == id {
+                    continue;
                 }
-                None => heap.null_raw_uav_at(run.base + 1 + n as u32),
-            }
-            run.shown[n] = id;
-        }
-        run.handed = handed;
-    }
-    let base = run.base;
-    const READ: usize = usize::MAX - 0x6d;
-    let first_read = list.first_use(READ);
-    // Each copy once per list, whichever list numbered it. The title records
-    // its lists on several threads, so a copy can be numbered by another list
-    // (or by the frame's fault notes) after this list's first dispatch: this
-    // list's shaders reach it through the directory all the same, and a copy
-    // it has not brought up to date, or not declared written, would be read
-    // as it stands and its stores never looked for. Keyed by hand-out (a
-    // number given back and handed out again is another copy), and looked
-    // over only when numbers were handed out since the list last looked.
-    // Keys: bits 63 and 62 set, then the kind in bits 61..59, apart from
-    // textures' and the others'.
-    //
-    // Not every numbered copy: not one nothing named in the last
-    // [`IDLE_FRAMES`] frames (by a root view, a constant or a fault). Before,
-    // every list with such a shader brought all of them up to date: the 1,023
-    // copies of one run, over 4 GB a list, most of the 31 GB a frame asked of
-    // the refreshes.
-    // shortcut: a shader that reaches a page of an idle copy through a
-    // pointer it read (no root view, no constant, no fault: the page has its
-    // copy) reads it as it stands; the copy is brought up to date again once
-    // something names it.
-    let key = |kind: usize, value: u64| 3 << 62 | kind << 59 | (value as usize & ((1 << 59) - 1));
-    let looks = [(0, 2, true), (1, 3, writes)];
-    let now = m.now;
-    for (epoch, each, wanted) in looks {
-        if !wanted || !list.first_use(key(epoch, m.handed)) {
-            continue;
-        }
-        let count = |w: usize, bytes: u64| {
-            WHOLE[w].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            WHOLE[w + 1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-        };
-        if each == 2 {
-            WHOLE[W_LISTS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        for c in m.copies.iter().flatten() {
-            if !list.first_use(key(each, c.id)) {
-                continue;
-            }
-            let (start, len) = c.span();
-            if c.used.get() + IDLE_FRAMES <= now {
-                if each == 2 {
-                    count(W_IDLE, len);
+                match c {
+                    Some(c) => {
+                        let (_, len) = c.span();
+                        let at = c.section.map_or(0, |s| s.0);
+                        heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
+                    }
+                    None => heap.null_raw_uav_at(run.base + 1 + n as u32),
                 }
+                run.shown[n] = id;
+            }
+            run.handed = handed;
+        }
+        let base = run.base;
+        const READ: usize = usize::MAX - 0x6d;
+        let first_read = list.first_use(READ);
+        let key = |kind: usize, value: u64| 3 << 62 | kind << 59 | (value as usize & ((1 << 59) - 1));
+        let looks = [(0, 2, true), (1, 3, writes)];
+        let now = m.now;
+        for (epoch, each, wanted) in looks {
+            if !wanted || !list.first_use(key(epoch, m.handed)) {
                 continue;
             }
+            let count = |w: usize, bytes: u64| {
+                WHOLE[w].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                WHOLE[w + 1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+            };
             if each == 2 {
-                count(W_REFRESHED, len);
-                c.shadow.refresh(list, start, len, Ask::sizeless(Who::RtWhole));
-            } else if c.shadow.uploaded() {
-                // A buffer object the title made for the CPU to write and the
-                // GPU to read: that a program storing by address could reach
-                // its copy through the directory is not a write of it
-                // (counted).
-                crate::bufobj::directory_declared();
-            } else {
-                c.shadow.gpu_writes(list, start, len);
+                WHOLE[W_LISTS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            for c in m.copies.iter().flatten() {
+                if !list.first_use(key(each, c.id)) {
+                    continue;
+                }
+                let (start, len) = c.span();
+                if c.used.get() + IDLE_FRAMES <= now {
+                    if each == 2 {
+                        count(W_IDLE, len);
+                    }
+                    continue;
+                }
+                if each == 2 {
+                    count(W_REFRESHED, len);
+                    to_refresh.push((c.shadow.clone(), start, len));
+                } else if c.shadow.uploaded() {
+                    crate::bufobj::directory_declared();
+                } else {
+                    to_write.push((c.shadow.clone(), start, len));
+                }
             }
         }
+        let keep = first_read.then(|| (m.directory.0.clone(), m.faults.0.clone()));
+        (m.directory.2, m.faults.2, base, keep)
+    };
+    // Perform shadow refreshes, write declarations, and list keeps after
+    // releasing `MEMORY` so concurrent RT dispatches don't serialize on them.
+    for (shadow, start, len) in to_refresh {
+        shadow.refresh(list, start, len, Ask::sizeless(Who::RtWhole));
     }
-    if first_read {
-        list.keep(&m.directory.0);
-        list.keep(&m.faults.0);
+    for (shadow, start, len) in to_write {
+        shadow.gpu_writes(list, start, len);
     }
-    Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
+    if let Some((dir, faults)) = keep_buffers {
+        list.keep(&dir);
+        list.keep(&faults);
+    }
+    Some(Ready { directory: directory_gpu, faults: faults_gpu, base })
 }
