@@ -376,7 +376,7 @@ fn back_list(kind: u32) -> This {
 
 fn start() -> bool {
     let default_threads = std::thread::available_parallelism()
-        .map(|n| (n.get() * 3 / 5).clamp(2, 12))
+        .map(|n| (n.get() / 2).clamp(2, 8))
         .unwrap_or(4);
     let threads = std::env::var("LARP_THIN_THREADS")
         .ok()
