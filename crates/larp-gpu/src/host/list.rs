@@ -939,6 +939,19 @@ impl HostList {
         self.deferred().heap_spans.push((heap_id, frame, spans));
     }
 
+    /// Records an in-flight [`crate::descriptor::host::HeapPass`] on this list
+    /// so recording can continue without waiting on `HEAP_PICKS`; `Host::submit`
+    /// (`materialize_heap_spans`) awaits completion if still running and attaches
+    /// the published spans.
+    pub(crate) fn keep_heap_pass_pending(
+        &self,
+        heap_id: u64,
+        frame: u64,
+        pass: std::sync::Arc<crate::descriptor::host::HeapPass>,
+    ) {
+        self.deferred().pending_heap_spans.push((heap_id, frame, pass));
+    }
+
     /// Materializes non-`only_held` refreshes and/or newly-open uploaded-object
     /// uses from `spans` onto this list (called once per unique snapshot in
     /// `Host::submit` using pre-partitioned index lists, so recording threads,

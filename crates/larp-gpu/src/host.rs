@@ -3654,6 +3654,10 @@ struct Deferred {
     /// `Host::submit` materializes refreshes and open-object uses once per
     /// unique `(heap_id, frame, snapshot)` across submissions.
     heap_spans: Vec<(u64, u64, crate::descriptor::host::HeapSpans)>,
+    /// Deferred `HeapPass` handles from recording threads that observed another
+    /// thread running the heap pass (`ClaimResult::Pending`) and continued
+    /// recording without blocking; resolved in `materialize_heap_spans`.
+    pending_heap_spans: Vec<(u64, u64, std::sync::Arc<crate::descriptor::host::HeapPass>)>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -3733,6 +3737,7 @@ impl Deferred {
             kept_ids,
             copies_held,
             heap_spans,
+            pending_heap_spans,
             held,
             refreshed,
             textures,
@@ -3798,6 +3803,7 @@ impl Deferred {
         kept_ids.reuse();
         copies_held.reuse();
         heap_spans.reuse();
+        pending_heap_spans.reuse();
         held.reuse();
         refreshed.reuse();
         textures.reuse();
@@ -5053,6 +5059,26 @@ pub(crate) fn forget_heap_spans(id: u64) {
 /// referenced shadows alive without paying 6,400 per-list `copies_held`
 /// inserts/drops or duplicate `shadow::object_written` uploads.
 fn materialize_heap_spans(runs: &[&HostList]) {
+    // Resolve any deferred `HeapPass` handles from recording threads that
+    // skipped blocking on `HEAP_PICKS` while another thread ran `heap_pass`.
+    // Drain outside `list.deferred()` before waiting on any condvar.
+    let mut pending: Vec<(usize, u64, u64, std::sync::Arc<crate::descriptor::host::HeapPass>)> = Vec::new();
+    for (idx, list) in runs.iter().enumerate() {
+        let mut d = list.deferred();
+        if !d.pending_heap_spans.is_empty() {
+            for (heap_id, frame, pass) in d.pending_heap_spans.drain(..) {
+                pending.push((idx, heap_id, frame, pass));
+            }
+        }
+    }
+    if !pending.is_empty() {
+        let _zone = larp_tracy::zone!("heap_pass: wait at submit");
+        for (idx, heap_id, frame, pass) in pending {
+            if let Some(spans) = pass.wait(frame) {
+                runs[idx].keep_heap_spans(heap_id, frame, spans);
+            }
+        }
+    }
     let mut attached: Vec<(usize, u64, u64, crate::descriptor::host::HeapSpans)> = Vec::new();
     for (idx, list) in runs.iter().enumerate() {
         let d = list.deferred();

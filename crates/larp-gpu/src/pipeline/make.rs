@@ -30,7 +30,7 @@
 //! passes and frames read ([`Pending::lasting`]).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -63,6 +63,13 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// Win32 thread ID of the worker currently compiling this pipeline (0 when
+    /// none), used by [`boost`] to raise its priority while a draw waits.
+    maker: AtomicU32,
+    /// Number of title threads currently waiting on this pipeline in
+    /// [`until_made`], preventing an early timeout from unboosting while
+    /// another thread is still waiting.
+    waiters: AtomicU32,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -86,6 +93,8 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: None,
+            maker: AtomicU32::new(0),
+            waiters: AtomicU32::new(0),
         }
     }
 
@@ -105,6 +114,8 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: Some(base.clone()),
+            maker: AtomicU32::new(0),
+            waiters: AtomicU32::new(0),
         }
     }
 
@@ -837,8 +848,106 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
 static KEPT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 
+/// Whether a draw waiting on an in-flight worker compile boosts that worker's
+/// priority to `THREAD_PRIORITY_NORMAL` (`LARP_PIPELINE_BOOST=0` disables).
+fn boosting() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_PIPELINE_BOOST").is_none_or(|v| v != "0"))
+}
+
+/// Raises (`up = true`) or restores (`up = false`) the priority of the worker
+/// currently compiling `p`, if one is recorded in `p.maker`.
+fn boost(p: &Pending, up: bool) {
+    if !boosting() {
+        return;
+    }
+    let tid = p.maker.load(Ordering::Acquire);
+    if tid == 0 {
+        return;
+    }
+    // SAFETY: `tid` is a thread of this process; the handle is closed before
+    // returning. If the worker moved on to another pipeline meanwhile, its own
+    // `MakerGuard` resets its priority to `THREAD_PRIORITY_BELOW_NORMAL`.
+    unsafe {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            OpenThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+            THREAD_SET_INFORMATION,
+        };
+        if let Ok(thread) = OpenThread(THREAD_SET_INFORMATION, false, tid) {
+            let priority = if up {
+                THREAD_PRIORITY_NORMAL
+            } else {
+                THREAD_PRIORITY_BELOW_NORMAL
+            };
+            let _ = SetThreadPriority(thread, priority);
+            let _ = CloseHandle(thread);
+        }
+    }
+}
+
+/// RAII guard for [`until_made`] that boosts the worker making `p` while at
+/// least one title thread is waiting on it, restoring base priority when the
+/// last waiter leaves.
+struct BoostGuard<'a>(&'a Pending);
+
+impl<'a> BoostGuard<'a> {
+    fn new(p: &'a Pending) -> Self {
+        if p.waiters.fetch_add(1, Ordering::AcqRel) == 0 {
+            boost(p, true);
+        }
+        Self(p)
+    }
+}
+
+impl Drop for BoostGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.waiters.fetch_sub(1, Ordering::AcqRel) == 1 {
+            boost(self.0, false);
+        }
+    }
+}
+
+/// RAII guard for a pipeline worker recording its thread ID on `p.maker` for
+/// the duration of `p.make()`, self-boosting if a waiter is already present,
+/// and restoring `THREAD_PRIORITY_BELOW_NORMAL` on drop.
+struct MakerGuard<'a>(&'a Pending);
+
+impl<'a> MakerGuard<'a> {
+    fn new(p: &'a Pending) -> Self {
+        // SAFETY: plain calls on the current worker thread.
+        unsafe {
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_NORMAL,
+            };
+            p.maker.store(GetCurrentThreadId(), Ordering::Release);
+            if boosting() && p.waiters.load(Ordering::Acquire) > 0 {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+            }
+        }
+        Self(p)
+    }
+}
+
+impl Drop for MakerGuard<'_> {
+    fn drop(&mut self) {
+        self.0.maker.store(0, Ordering::Release);
+        // SAFETY: plain call on our own worker thread.
+        unsafe {
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+            };
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
+}
+
 /// Waits until `p` is made or `left` has passed.
 fn until_made(p: &Pending, left: Duration) {
+    if p.made.get().is_some() {
+        return;
+    }
+    let _boost = BoostGuard::new(p);
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1346,7 +1455,10 @@ fn workers() -> bool {
                         let asked = Instant::now();
                         let p = next(live_cap);
                         let began = Instant::now();
-                        p.make();
+                        {
+                            let _maker = MakerGuard::new(&p);
+                            p.make();
+                        }
                         {
                             let _q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             BUSY.fetch_sub(1, Ordering::Relaxed);

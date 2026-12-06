@@ -184,26 +184,124 @@ impl HeapSpansInner {
 
 pub(crate) type HeapSpans = std::sync::Arc<HeapSpansInner>;
 
-/// The heap buffer views pass's completed state for one host heap: the
-/// last frame whose pass ran to the end, with the spans it found; none
-/// until the first pass completes (no reserved frame value). Raised only
-/// under the pass's lock, after the pass's work is done; read under its
-/// own tiny lock (an `Arc` clone), never contended by the pass itself.
+/// Result of attempting to claim the per-frame heap buffer views pass on a
+/// [`HeapPass`].
+pub(crate) enum ClaimResult {
+    /// A completed pass for `frame` or a later one is already published.
+    Done(HeapSpans),
+    /// Another recording thread is currently running the pass for `frame`
+    /// (or a later one); the caller can defer attachment until submit.
+    Pending,
+    /// This thread claimed the pass for `frame` and must publish (or release
+    /// the claim via [`HeapPassClaim`] on early exit / panic).
+    Owner,
+}
+
 #[derive(Default)]
-pub(crate) struct HeapPass(Mutex<Option<(u64, HeapSpans)>>);
+struct HeapPassState {
+    done: Option<(u64, HeapSpans)>,
+    claimed: Option<u64>,
+}
+
+/// The heap buffer views pass's state for one host heap: the last frame whose
+/// pass ran to completion (with its spans) and the frame currently claimed by
+/// an owning recording thread. Only one thread runs the pass per frame; other
+/// recording threads receive [`ClaimResult::Pending`] and continue recording
+/// without blocking on `HEAP_PICKS`, resolving the published spans in
+/// `Host::submit` (`materialize_heap_spans`).
+#[derive(Default)]
+pub(crate) struct HeapPass {
+    state: Mutex<HeapPassState>,
+    cv: std::sync::Condvar,
+}
+
+/// RAII guard that releases an active [`HeapPass`] claim if the owner exits or
+/// panics before publishing.
+pub(crate) struct HeapPassClaim<'a> {
+    pass: &'a HeapPass,
+    frame: u64,
+    active: bool,
+}
+
+impl<'a> HeapPassClaim<'a> {
+    pub(crate) fn new(pass: &'a HeapPass, frame: u64) -> Self {
+        Self { pass, frame, active: true }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for HeapPassClaim<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.pass.unclaim(self.frame);
+        }
+    }
+}
 
 impl HeapPass {
     /// The spans of a completed pass for `frame` or a later one.
     pub(crate) fn done(&self, frame: u64) -> Option<HeapSpans> {
-        let done = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        done.as_ref().filter(|(at, _)| *at >= frame).map(|(_, spans)| spans.clone())
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.done.as_ref().filter(|(at, _)| *at >= frame).map(|(_, spans)| spans.clone())
     }
 
-    /// The pass for `frame` completed with `spans` (never lowered).
+    /// Attempts to read a published snapshot for `frame`, observe an in-flight
+    /// pass from another thread, or claim ownership of running the pass.
+    pub(crate) fn try_claim(&self, frame: u64) -> ClaimResult {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, spans)) = &state.done
+            && *at >= frame
+        {
+            return ClaimResult::Done(spans.clone());
+        }
+        if state.claimed.is_some_and(|at| at >= frame) {
+            return ClaimResult::Pending;
+        }
+        state.claimed = Some(frame);
+        ClaimResult::Owner
+    }
+
+    /// The pass for `frame` completed with `spans` (never lowered). Clears the
+    /// active claim if it matches `frame` and wakes any submitter waiting on it.
     pub(crate) fn publish(&self, frame: u64, spans: HeapSpans) {
-        let mut done = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if done.as_ref().is_none_or(|(at, _)| *at < frame) {
-            *done = Some((frame, spans));
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.done.as_ref().is_none_or(|(at, _)| *at < frame) {
+            state.done = Some((frame, spans));
+        }
+        if state.claimed == Some(frame) {
+            state.claimed = None;
+        }
+        self.cv.notify_all();
+    }
+
+    /// Releases an active claim for `frame` without publishing (e.g. if a pass
+    /// was already completed or the owner panicked) and wakes any waiters.
+    pub(crate) fn unclaim(&self, frame: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.claimed == Some(frame) {
+            state.claimed = None;
+            self.cv.notify_all();
+        }
+    }
+
+    /// Waits at submission time for a pass for `frame` (or a later frame) to
+    /// finish if one is currently in flight, returning the published spans.
+    pub(crate) fn wait(&self, frame: u64) -> Option<HeapSpans> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some((at, spans)) = &state.done
+                && *at >= frame
+            {
+                return Some(spans.clone());
+            }
+            if state.claimed.is_some_and(|at| at >= frame) {
+                state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            return state.done.as_ref().map(|(_, spans)| spans.clone());
         }
     }
 
@@ -212,7 +310,13 @@ impl HeapPass {
     /// Clears the published pass (when live-toggled off).
     #[allow(dead_code)]
     pub(crate) fn clear(&self) {
-        let gone = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let gone = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.claimed = None;
+            let gone = state.done.take();
+            self.cv.notify_all();
+            gone
+        };
         drop(gone);
     }
 }
@@ -4608,5 +4712,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn heap_pass_claim_pending_wait_and_unclaim() {
+        let pass = std::sync::Arc::new(HeapPass::default());
+        let empty = || {
+            std::sync::Arc::new(HeapSpansInner {
+                all: Box::from(Vec::new()),
+                refresh: Box::from(Vec::new()),
+                objects: Box::from(Vec::new()),
+                bytes: 0,
+            })
+        };
+
+        // First thread claims frame 10 -> Owner; second thread sees Pending.
+        assert!(matches!(pass.try_claim(10), ClaimResult::Owner));
+        assert!(matches!(pass.try_claim(10), ClaimResult::Pending));
+
+        // Submitter waiting on frame 10 wakes as soon as owner publishes.
+        let p2 = pass.clone();
+        let waiter = std::thread::spawn(move || p2.wait(10));
+        let snap10 = empty();
+        pass.publish(10, snap10.clone());
+        let got = waiter.join().unwrap().expect("waiter should receive published spans");
+        assert!(std::sync::Arc::ptr_eq(&got, &snap10));
+
+        // Subsequent callers for frame 10 immediately observe Done.
+        match pass.try_claim(10) {
+            ClaimResult::Done(s) => assert!(std::sync::Arc::ptr_eq(&s, &snap10)),
+            _ => panic!("expected Done for already-published frame 10"),
+        }
+
+        // If an owner for frame 11 drops its ClaimGuard without publishing,
+        // a waiter wakes and falls back to the last completed snapshot (frame 10).
+        assert!(matches!(pass.try_claim(11), ClaimResult::Owner));
+        let guard = HeapPassClaim::new(&pass, 11);
+        let p3 = pass.clone();
+        let waiter2 = std::thread::spawn(move || p3.wait(11));
+        drop(guard);
+        let fallback = waiter2.join().unwrap().expect("waiter should fall back to frame 10");
+        assert!(std::sync::Arc::ptr_eq(&fallback, &snap10));
+
+        // Clear resets both done and claimed.
+        pass.clear();
+        assert!(pass.done(10).is_none());
+        assert!(matches!(pass.try_claim(10), ClaimResult::Owner));
+        pass.unclaim(10);
     }
 }

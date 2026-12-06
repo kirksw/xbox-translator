@@ -4730,36 +4730,66 @@ impl State {
         let frame = crate::frame::current();
         let fast_bind = self.mode.fast_bind;
         let published = host.heap_pass();
-        // Without the picks' lock when this frame's pass (or a later one)
-        // for the heap has completed.
-        let spans = match published.done(frame) {
-            Some(spans) => spans,
-            None => {
-                let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
-                // Rechecked under the pass's lock: a pass that completed
-                // meanwhile (for this frame or a later one) is taken as is.
-                match published.done(frame) {
-                    Some(spans) => spans,
-                    None => {
-                        let picks = kept
-                            .get_or_insert_with(Default::default)
-                            .entry(host.id())
-                            .or_default();
-                        if picks.published.is_none() {
-                            picks.published = Some(published.clone());
+        if fast_bind {
+            // Non-blocking convoy avoidance (Darner `heap_order` pattern):
+            // only the first thread to claim `frame` locks `HEAP_PICKS` and
+            // runs `heap_pass`; concurrent recording threads observe `Pending`,
+            // record the `HeapPass` handle on their list, and immediately
+            // continue recording. `Host::submit` (`materialize_heap_spans`)
+            // awaits completion only if the owner is still running.
+            match published.try_claim(frame) {
+                crate::descriptor::host::ClaimResult::Done(spans) => {
+                    list.keep_heap_spans(host.id(), frame, spans);
+                }
+                crate::descriptor::host::ClaimResult::Pending => {
+                    list.keep_heap_pass_pending(host.id(), frame, published.clone());
+                }
+                crate::descriptor::host::ClaimResult::Owner => {
+                    let mut claim = crate::descriptor::host::HeapPassClaim::new(&published, frame);
+                    let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+                    let spans = match published.done(frame) {
+                        Some(spans) => spans,
+                        None => {
+                            let picks = kept
+                                .get_or_insert_with(Default::default)
+                                .entry(host.id())
+                                .or_default();
+                            if picks.published.is_none() {
+                                picks.published = Some(published.clone());
+                            }
+                            let spans = heap_pass(heap, host, picks, true);
+                            published.publish(frame, spans.clone());
+                            claim.disarm();
+                            spans
                         }
-                        let spans = heap_pass(heap, host, picks, fast_bind);
-                        // Published before the lock is let go: a recorder
-                        // that waited on it finds the pass complete.
-                        published.publish(frame, spans.clone());
-                        spans
-                    }
+                    };
+                    drop(kept);
+                    drop(claim);
+                    list.keep_heap_spans(host.id(), frame, spans);
                 }
             }
-        };
-        if fast_bind {
-            list.keep_heap_spans(host.id(), frame, spans);
         } else {
+            let spans = match published.done(frame) {
+                Some(spans) => spans,
+                None => {
+                    let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+                    match published.done(frame) {
+                        Some(spans) => spans,
+                        None => {
+                            let picks = kept
+                                .get_or_insert_with(Default::default)
+                                .entry(host.id())
+                                .or_default();
+                            if picks.published.is_none() {
+                                picks.published = Some(published.clone());
+                            }
+                            let spans = heap_pass(heap, host, picks, false);
+                            published.publish(frame, spans.clone());
+                            spans
+                        }
+                    }
+                }
+            };
             for (shadow, from, to) in spans.all.iter() {
                 shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
             }
