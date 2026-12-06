@@ -1206,16 +1206,22 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self) -> Option<Arc<Pending>> {
+    fn pop(&mut self, allow_queued: bool) -> Option<(Arc<Pending>, bool)> {
         // A requested entry can have been claimed by a title thread ([`claim`]).
-        let requested = std::iter::from_fn(|| self.requested.pop_front())
-            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
+        if let Some(p) = std::iter::from_fn(|| self.requested.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)
+        {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            return Some((p, true));
+        }
+        if !allow_queued {
+            return None;
+        }
         // A queued entry can have been asked for since, and claimed.
-        let p = requested.or_else(|| {
-            std::iter::from_fn(|| self.queued.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-        })?;
+        let p = std::iter::from_fn(|| self.queued.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        Some(p)
+        Some((p, false))
     }
 }
 
@@ -1245,11 +1251,24 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next() -> Arc<Pending> {
+/// Maximum concurrent background (`QUEUED`) pipeline compiles once active
+/// gameplay has started (`!holding_input() && frame >= 120`). Keeps full
+/// `worker_count()` parallelism during boot preload and for draw-blocking
+/// (`REQUESTED`) compiles, while preventing 20 background compiles from
+/// preempting the 8 title recording threads on P-cores.
+fn live_worker_cap() -> u64 {
+    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    (logical / 4).clamp(2, 4) as u64
+}
+
+fn next(live_cap: u64) -> (Arc<Pending>, bool, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop() {
-            return p;
+        let in_gameplay = !holding_input() && crate::frame::current() >= 120;
+        let allow_queued = !in_gameplay || BUSY.load(Ordering::Relaxed) < live_cap;
+        if let Some((p, urgent)) = queue.pop(allow_queued) {
+            BUSY.fetch_add(1, Ordering::Relaxed);
+            return (p, urgent, in_gameplay);
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -1307,25 +1326,44 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let workers = worker_count();
+        let live_cap = live_worker_cap();
         for i in 0..workers {
             let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
             if let Some(stack) = worker_stack() {
                 builder = builder.stack_size(stack);
             }
-            let spawned = builder.spawn(|| {
+            let spawned = builder.spawn(move || {
                     // Below the title's own threads (loading, recording).
                     // SAFETY: a plain call on our own thread.
+                    let mut lowest = false;
                     unsafe {
                         use windows::Win32::System::Threading::*;
                         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                     }
                     loop {
                         let asked = Instant::now();
-                        let p = next();
+                        let (p, urgent, in_gameplay) = next(live_cap);
+                        let want_lowest = in_gameplay && !urgent;
+                        if want_lowest != lowest {
+                            lowest = want_lowest;
+                            // SAFETY: a plain call on our own thread.
+                            unsafe {
+                                use windows::Win32::System::Threading::*;
+                                let prio = if lowest {
+                                    THREAD_PRIORITY_LOWEST
+                                } else {
+                                    THREAD_PRIORITY_BELOW_NORMAL
+                                };
+                                let _ = SetThreadPriority(GetCurrentThread(), prio);
+                            }
+                        }
                         let began = Instant::now();
-                        BUSY.fetch_add(1, Ordering::Relaxed);
                         p.make();
-                        BUSY.fetch_sub(1, Ordering::Relaxed);
+                        {
+                            let _q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                            BUSY.fetch_sub(1, Ordering::Relaxed);
+                            AVAILABLE.notify_one();
+                        }
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);

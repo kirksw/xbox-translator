@@ -1518,6 +1518,12 @@ impl Record {
         (self.generation >> KIND_SHIFT == 0 && self.generation != 0)
             .then(|| u64::from(self.generation) << 32 | u64::from(self.i))
     }
+
+    /// Whether this record is a placed view (`generation >> KIND_SHIFT == PLACED`).
+    #[inline]
+    pub(crate) fn is_placed(&self) -> bool {
+        self.generation >> KIND_SHIFT == PLACED
+    }
 }
 
 /// The record at `handle` (a slot of a view heap), if it names a view that

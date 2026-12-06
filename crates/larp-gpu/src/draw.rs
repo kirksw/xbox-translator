@@ -1351,19 +1351,24 @@ enum Source {
 /// views when the list's refreshes are emptied (a title copy,
 /// `HostList::refresh_key`); the textures' when a texture of the list goes
 /// from another use to one that writes it (`HostList::texture_writes`).
-/// Direct-mapped per-list cache of recently resolved staged table-entry
-/// records (`Seen::repeat_get` / `Seen::repeat_put`), skipping `stage::quick_keeping`
-/// on repeated draws within the same host list, heap, live scope, and `stage::moved()`.
+/// Direct-mapped per-list cache of recently resolved staged table-entry and
+/// `PLACED_TABLE` records (`Seen::repeat_get` / `Seen::repeat_put`), skipping
+/// `stage::quick_keeping` (and its `carried_hashed`/`carried_entry` hashes +
+/// `PLACED_TABLE` atomic loads) on repeated draws within the same host list,
+/// heap, live scope, and `stage::moved()`.
 const REPEAT_CACHE_SIZE: usize = 256;
 
 #[derive(Clone, Copy, Default)]
 struct RepeatEntry {
-    key: u64,
+    i: u32,
+    generation: u32,
+    carried: [u32; 5],
+    is_placed: bool,
     epoch: u32,
     index: u32,
     n: u32,
     texture: bool,
-    carried: bool,
+    was_carried: bool,
 }
 
 #[derive(Default)]
@@ -1470,33 +1475,43 @@ impl Seen {
     }
 
     #[inline]
-    fn repeat_slot(key: u64) -> usize {
-        let h = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    fn repeat_slot(r: &crate::descriptor::Record) -> usize {
+        let mut h = (u64::from(r.generation) << 32) | u64::from(r.i);
+        if r.is_placed() {
+            h ^= (u64::from(r.carried[4]) << 32) | u64::from(r.carried[0]);
+        }
+        h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         ((h ^ (h >> 32)) as usize) & (REPEAT_CACHE_SIZE - 1)
     }
 
     #[inline]
-    fn repeat_get(&mut self, heap_key: usize, moved: u64, key: u64) -> Option<RepeatEntry> {
-        self.sync_repeat(heap_key, moved);
+    fn repeat_get(&self, r: &crate::descriptor::Record) -> Option<RepeatEntry> {
         if self.repeat.is_empty() {
             return None;
         }
-        let e = self.repeat[Self::repeat_slot(key)];
-        (e.epoch == self.repeat_gen && e.key == key).then_some(e)
+        let e = self.repeat[Self::repeat_slot(r)];
+        if e.epoch != self.repeat_gen || e.i != r.i || e.generation != r.generation {
+            return None;
+        }
+        let placed = r.is_placed();
+        if e.is_placed != placed {
+            return None;
+        }
+        if placed && e.carried != r.carried {
+            return None;
+        }
+        Some(e)
     }
 
     #[inline]
     fn repeat_put(
         &mut self,
-        heap_key: usize,
-        moved: u64,
-        key: u64,
+        r: &crate::descriptor::Record,
         index: u32,
         n: usize,
         texture: bool,
-        carried: bool,
+        was_carried: bool,
     ) {
-        self.sync_repeat(heap_key, moved);
         if self.repeat.is_empty() {
             self.repeat = vec![RepeatEntry::default(); REPEAT_CACHE_SIZE];
             if self.repeat_gen == 0 {
@@ -1506,13 +1521,17 @@ impl Seen {
         let Ok(n32) = u32::try_from(n) else {
             return;
         };
-        self.repeat[Self::repeat_slot(key)] = RepeatEntry {
-            key,
+        let is_placed = r.is_placed();
+        self.repeat[Self::repeat_slot(r)] = RepeatEntry {
+            i: r.i,
+            generation: r.generation,
+            carried: if is_placed { r.carried } else { [0; 5] },
+            is_placed,
             epoch: self.repeat_gen,
             index,
             n: n32,
             texture,
-            carried,
+            was_carried,
         };
     }
 
@@ -5984,6 +6003,7 @@ impl State {
             *stage_begun = true;
         }
         let moved = crate::descriptor::stage::moved();
+        self.seen.sync_repeat(heap_key, moved);
         self.seen.refreshes_now(list);
         self.seen.textures_now(list);
         self.seen.objects_now();
@@ -7222,26 +7242,24 @@ impl State {
                 None => crate::descriptor::staged_record(handle),
             },
         };
-        // List-local repeat-record cache: skip `stage::quick_keeping` when the
-        // exact same table entry was already resolved in this list under the
-        // same heap, live scope, and `stage::moved()` generation.
-        let repeat_key = if staged_here && self.mode.fast_stand {
-            record.as_ref().and_then(crate::descriptor::Record::table_key)
+        // List-local repeat-record cache: skip `stage::quick_keeping` (and
+        // `carried_hashed`/`carried_entry` + `PLACED_TABLE` atomics) when the
+        // exact same table-entry or `PLACED_TABLE` record was already resolved
+        // in this list under the same heap, live scope, and `stage::moved()`.
+        let cacheable_rec = if staged_here && self.mode.fast_stand {
+            record.as_ref().filter(|r| r.table_key().is_some() || r.is_placed())
         } else {
             None
         };
-        let moved_now = if repeat_key.is_some() { stage::moved() } else { 0 };
-        if let Some(rk) = repeat_key
-            && let Some(hit) = self.seen.repeat_get(heap_key, moved_now, rk)
+        if let Some(r) = cacheable_rec
+            && let Some(hit) = self.seen.repeat_get(r)
             && self.seen.named.test(hit.n as usize)
         {
             let ready = self.seen.ready(list, hit.n as usize, kind, hit.texture);
             if ready.is_some() || !read {
                 #[cfg(feature = "diagnostics")]
-                if let Some(r) = &record {
-                    self.repeat_checked(list, r, read && !hit.texture);
-                }
-                count_view(if hit.carried { Sight::Carried } else { Sight::Table });
+                self.repeat_checked(list, r, read && !hit.texture);
+                count_view(if hit.was_carried { Sight::Carried } else { Sight::Table });
                 count_view(Sight::Repeat);
                 count(staged_kind);
                 as_constants();
@@ -7262,18 +7280,20 @@ impl State {
         // Named by the list already, with nothing left to make readable (or
         // nothing to make readable now: the stage does not read it).
         if staged_here
-            && let Some(_r) = &record
+            && let Some(r) = &record
             && let Some(q) = quick
             && let Some(n) = stage::numbered(q.index)
             && self.seen.named.test(n)
         {
-            if let Some(rk) = repeat_key {
-                self.seen.repeat_put(heap_key, moved_now, rk, q.index, n, q.texture, q.carried);
+            if self.mode.fast_stand
+                && (r.table_key().is_some() || (r.is_placed() && !q.carried))
+            {
+                self.seen.repeat_put(r, q.index, n, q.texture, q.carried);
             }
             let ready = self.seen.ready(list, n, kind, q.texture);
             if ready.is_some() || !read {
                 #[cfg(feature = "diagnostics")]
-                self.repeat_checked(list, _r, read && !q.texture);
+                self.repeat_checked(list, r, read && !q.texture);
                 count_view(if q.carried { Sight::Carried } else { Sight::Table });
                 count_view(Sight::Repeat);
                 count(staged_kind);
@@ -7330,13 +7350,14 @@ impl State {
                         }
                     }
                     let texture = crate::descriptor::host::is_texture_view(taken.view());
-                    if matches!(taken.found, Found::Table | Found::Carried)
-                        && let (Some(rk), Some(n)) = (repeat_key, n)
+                    if self.mode.fast_stand
+                        && let Some(n) = n
+                        && ((r.table_key().is_some()
+                            && matches!(taken.found, Found::Table | Found::Carried))
+                            || (r.is_placed() && matches!(taken.found, Found::Table)))
                     {
                         self.seen.repeat_put(
-                            heap_key,
-                            stage::moved(),
-                            rk,
+                            &r,
                             index,
                             n,
                             texture,
