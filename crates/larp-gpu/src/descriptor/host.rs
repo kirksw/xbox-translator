@@ -1956,21 +1956,26 @@ impl HostHeap {
     ///
     /// [`dynamic`]: HostHeap::dynamic
     pub(crate) fn release(&self, first: u32, n: u32) {
-        let Some((at, end)) = self.slots.release_slots(first, n) else {
+        let Some(at) = first.checked_sub(self.dynamic_base) else {
             return;
         };
-        // A list's slots keep nothing (the list holds what they show): what
-        // another user of the slots kept goes here, not when the slot is
-        // next written.
+        let end = at.saturating_add(n).min(self.dynamic) as usize;
+        // Clear any kept resource references *before* publishing the free bits
+        // so a concurrent allocator cannot claim the slot and have its new
+        // reference retired by us; COM retirement runs after unlocking.
+        let mut retire = Vec::new();
         if self.dynamic_kept.load(std::sync::atomic::Ordering::Acquire) {
             let from = (self.dynamic_base + at) as usize;
             let to = from + end.saturating_sub(at as usize);
             for slot in self.kept.get(from..to).into_iter().flatten() {
-                let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-                if let Some(old) = old {
-                    crate::host::retire(old);
+                if let Some(old) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    retire.push(old);
                 }
             }
+        }
+        let _ = self.slots.release_slots(first, n);
+        for old in retire {
+            crate::host::retire(old);
         }
     }
 

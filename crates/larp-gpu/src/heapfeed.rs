@@ -1856,6 +1856,7 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
             }
         }
         QUEUED.store(false, Ordering::Release);
+        INCOMPLETE.store(false, Ordering::Release);
         let queued = std::mem::take(&mut guard.queued);
         for q in &queued {
             guard.staging.taken(q.arena, number);

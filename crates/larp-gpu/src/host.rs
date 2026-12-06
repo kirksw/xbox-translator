@@ -10079,6 +10079,9 @@ impl Host {
             // arenas and retry once before this submission executes.
             self.settle(&mut submitted, 0);
             crate::heapfeed::send(self, this_submission);
+            // Clear any residual flag if the retry also hit OOM so the next
+            // submission's successful drain never triggers a spurious settle.
+            let _ = crate::heapfeed::take_incomplete();
         }
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the

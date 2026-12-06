@@ -1065,7 +1065,8 @@ pub(super) fn lane_uniform(
                         && !name.starts_with("v_fmac")
                         && !name.starts_with("v_mac")
                         && !name.starts_with("v_dot")
-                        && !name.contains("lane") =>
+                        && !name.contains("lane")
+                        && !super::made::partial(name) =>
                 {
                     v.src.clone()
                 }
@@ -12301,6 +12302,26 @@ mod w32_barrier_opt_tests {
         assert!(
             uni_not_all.is_empty(),
             "definitions in non-all-lane blocks must be excluded from lane_uniform"
+        );
+
+        // 8. Partial-write 16-bit VALU ops (e.g. v_cvt_f16_f32) preserve the old upper
+        //    half of the destination VGPR, so they must not be marked lane_uniform even
+        //    when their explicit scalar input is uniform.
+        let partial_words = [
+            0xBE84_0381u32, // s_mov_b32 s4, 1
+            0x7E06_1404,    // v_cvt_f16_f32 v3, s4 (VOP1 op 0x0a)
+            0xBF81_0000,
+        ];
+        let code_partial: Vec<u8> = partial_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p_partial = ir::build(&code_partial, true, 8).expect("ir::build");
+        let st_partial = structure::structure(&p_partial).expect("structure");
+        assert_eq!(p_partial.blocks[0].insts[1].name(), "v_cvt_f16_f32");
+        let v3_val = p_partial.blocks[0].insts[1].writes[0].1;
+        let all_partial = vec![true; p_partial.blocks.len()];
+        let uni_partial = lane_uniform(&p_partial, &st_partial, &all_partial, &[]);
+        assert!(
+            !uni_partial.contains(&v3_val),
+            "partial-write v_cvt_f16_f32 preserves upper 16 bits and must not be marked lane_uniform"
         );
     }
 }
