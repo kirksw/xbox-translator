@@ -4879,4 +4879,32 @@ mod avx2_tests {
             assert_eq!(changed_runs(&a, &b), changed_runs_scalar(&a, &b));
         }
     }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn changed_runs_avx2_direct_matches_scalar() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut seed = 0x5EED_CAFE_1234_5678u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed >> 32
+        };
+        for len in [32usize, 33, 63, 64, 65, 127, 128, 255, 1024, 4093] {
+            let a: Vec<u8> = (0..len).map(|_| (next() & 0xFF) as u8).collect();
+            let mut b = a.clone();
+            for _ in 0..8 {
+                let off = (next() as usize) % len;
+                let run = (1 + ((next() as usize) % 48)).min(len - off);
+                for j in off..off + run {
+                    b[j] ^= 0xA5;
+                }
+            }
+            // SAFETY: runtime AVX2 feature check succeeded above.
+            let avx2 = unsafe { changed_runs_avx2(&b, &a) };
+            let scalar = changed_runs_scalar(&b, &a);
+            assert_eq!(avx2, scalar, "direct avx2 mismatch at len={len}");
+        }
+    }
 }

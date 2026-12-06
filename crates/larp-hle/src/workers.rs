@@ -58,6 +58,21 @@ pub unsafe fn install(hash: &str, base: usize) {
     // when it is empty): 32.
     // Its memory is a 16-slot array in `.data` (`0x1478f6a50`, only `0x1428c24c3: lea rdx, [..]`
     // names it), so the pool moves to a buffer of ours the `lea` reaches.
+    // Pre-validate all target byte sites before applying any patch so a
+    // mismatch cannot leave the title partially mutated.
+    let lea_expected: [u8; 7] = [0x48, 0x8d, 0x15, 0x86, 0x45, 0x03, 0x05];
+    let size_expected: [u8; 6] = [0x41, 0xb8, 0x00, 0x03, 0x10, 0x00];
+    let matches = |addr: usize, expected: &[u8]| -> bool {
+        // SAFETY: `base` is the mapped title image; no title thread runs yet.
+        unsafe { std::slice::from_raw_parts(addr as *const u8, expected.len()) == expected }
+    };
+    if !matches(base + CONTEXT_POOL_LEA, &lea_expected)
+        || !matches(base + CONTEXT_POOL_SIZE, &size_expected)
+        || !POOLS.iter().all(|&(rva, was)| matches(base + rva, &was.to_le_bytes()))
+    {
+        tracing::warn!("LARP_TITLE_WORKERS: target bytes do not match build 1.0.2.1; left as the title has them");
+        return;
+    }
     let len = (CONTEXT * CONTEXTS) as usize;
     let Ok(buffer) = larp_loader::near_data(base + CONTEXT_POOL_LEA, len) else {
         tracing::warn!("LARP_TITLE_WORKERS: no room near the title for its context pool; left as the title has it");
@@ -68,9 +83,9 @@ pub unsafe fn install(hash: &str, base: usize) {
     lea.extend(disp.to_le_bytes());
     let size = (CONTEXT * CONTEXTS).to_le_bytes();
     // SAFETY: as below; each patch checks the bytes first. The size goes in only after the `lea`.
-    let moved = unsafe { larp_loader::callhook::patch_bytes(base + CONTEXT_POOL_LEA, &[0x48, 0x8d, 0x15, 0x86, 0x45, 0x03, 0x05], &lea) }
+    let moved = unsafe { larp_loader::callhook::patch_bytes(base + CONTEXT_POOL_LEA, &lea_expected, &lea) }
         .and_then(|()| unsafe {
-            larp_loader::callhook::patch_bytes(base + CONTEXT_POOL_SIZE, &[0x41, 0xb8, 0x00, 0x03, 0x10, 0x00], &[0x41, 0xb8, size[0], size[1], size[2], size[3]])
+            larp_loader::callhook::patch_bytes(base + CONTEXT_POOL_SIZE, &size_expected, &[0x41, 0xb8, size[0], size[1], size[2], size[3]])
         });
     match moved {
         Ok(()) => tracing::info!(contexts = CONTEXTS, at = format_args!("{buffer:#x}"), "title worker pool: per-thread context pool moved and raised (LARP_TITLE_WORKERS)"),

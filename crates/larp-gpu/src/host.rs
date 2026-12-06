@@ -15207,24 +15207,44 @@ pub(crate) mod wait_test_support;
 /// submission (14,768 sends over 6,971 submissions in a 30 s capture), so a
 /// list checked in order, kept between submissions so it allocates once.
 
-struct SentOnce<T>(Vec<*const T>);
+struct SentOnce<T> {
+    small: Vec<*const T>,
+    overflow: Option<std::collections::HashSet<usize>>,
+}
 
 impl<T> SentOnce<T> {
+    const SMALL_CAP: usize = 16;
+
     const fn new() -> Self {
-        Self(Vec::new())
+        Self { small: Vec::new(), overflow: None }
     }
 
     fn clear(&mut self) {
-        self.0.clear();
+        self.small.clear();
+        if let Some(set) = &mut self.overflow {
+            set.clear();
+        }
     }
 
     /// True the first time `object` (by allocation) is seen since [`Self::clear`].
     fn first(&mut self, object: &std::sync::Arc<T>) -> bool {
         let at = std::sync::Arc::as_ptr(object);
-        if self.0.contains(&at) {
+        if let Some(set) = &mut self.overflow {
+            return set.insert(at as usize);
+        }
+        if self.small.contains(&at) {
             return false;
         }
-        self.0.push(at);
+        if self.small.len() < Self::SMALL_CAP {
+            self.small.push(at);
+            return true;
+        }
+        let mut set = std::collections::HashSet::with_capacity(Self::SMALL_CAP * 2);
+        for &p in &self.small {
+            set.insert(p as usize);
+        }
+        set.insert(at as usize);
+        self.overflow = Some(set);
         true
     }
 }

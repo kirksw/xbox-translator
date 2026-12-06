@@ -901,9 +901,8 @@ fn lanes_strip<const LANES: usize, const PER: usize, const STRIDE: usize>(
             {
                 return Err(Error("invalid lane terminal state"));
             }
-            if src[*src_pos..].iter().any(|&b| b != 0) {
-                return Err(Error("nonzero data after the stream"));
-            }
+            // Trailing bytes after the completed stream are tolerated, matching
+            // the prior decoder contract when callers pass a larger source span.
             return Ok(());
         }
         idle = if progress { 0 } else { idle + 1 };
