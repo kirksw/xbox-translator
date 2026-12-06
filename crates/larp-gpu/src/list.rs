@@ -1106,6 +1106,40 @@ pub(crate) struct Barrier {
     last: u64,
 }
 
+impl Barrier {
+    /// Encodes only the active union fields of `ptr` into 4 `u64` words without
+    /// reading uninitialized union/padding bytes (e.g. UAV barriers only
+    /// initialize `first`).
+    pub(super) unsafe fn encode(ptr: *const Barrier) -> [u64; 4] {
+        // SAFETY: caller guarantees `ptr` points to a valid `Barrier`.
+        unsafe {
+            let kind = std::ptr::addr_of!((*ptr).kind).read();
+            let flags = std::ptr::addr_of!((*ptr).flags).read();
+            let first = std::ptr::addr_of!((*ptr).first).read() as u64;
+            let (second, last) = match kind {
+                0 => (
+                    std::ptr::addr_of!((*ptr).second).read(),
+                    u64::from(std::ptr::addr_of!((*ptr).last).cast::<u32>().read()),
+                ),
+                1 => (std::ptr::addr_of!((*ptr).second).read(), 0),
+                _ => (0, 0),
+            };
+            [u64::from(kind) | (u64::from(flags) << 32), first, second, last]
+        }
+    }
+
+    #[cfg_attr(test, allow(dead_code))]
+    pub(super) fn decode(w: &[u64]) -> Barrier {
+        Barrier {
+            kind: w[0] as u32,
+            flags: (w[0] >> 32) as u32,
+            first: w[1] as This,
+            second: w[2],
+            last: w[3],
+        }
+    }
+}
+
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far), or is a transition of a texture:
 /// recorded here as the texture barrier it stands for

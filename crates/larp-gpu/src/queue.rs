@@ -774,7 +774,6 @@ enum QueuedOp {
     Execute {
         queue: usize,
         recordings: Vec<Arc<crate::list::thin::Recording>>,
-        title_lists: Vec<usize>,
     },
     Signal {
         queue: usize,
@@ -785,17 +784,23 @@ enum QueuedOp {
         queue: usize,
         fence: usize,
         value: u64,
+        /// Pre-registered on the calling thread before `Queue::Wait` returns
+        /// so a CPU fence signal + rewind cannot be missed before `larp-submit`
+        /// pops this op.
+        latch: Arc<AtomicBool>,
     },
 }
 
 struct SubmitLine {
     ops: VecDeque<QueuedOp>,
-    busy: bool,
+    next_seq: u64,
+    done_seq: u64,
 }
 
 static SUBMIT_LINE: Mutex<SubmitLine> = Mutex::new(SubmitLine {
     ops: VecDeque::new(),
-    busy: false,
+    next_seq: 0,
+    done_seq: 0,
 });
 static SUBMIT_WAKE: Condvar = Condvar::new();
 static SUBMIT_DRAINED: Condvar = Condvar::new();
@@ -840,36 +845,36 @@ fn submit_worker() {
             let mut line = lock(&SUBMIT_LINE);
             loop {
                 if let Some(op) = line.ops.pop_front() {
-                    line.busy = true;
                     break op;
                 }
                 line = SUBMIT_WAKE.wait(line).unwrap_or_else(|e| e.into_inner());
             }
         };
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match op {
-            QueuedOp::Execute {
-                queue,
-                recordings,
-                title_lists,
-            } => {
+            QueuedOp::Execute { queue, recordings } => {
                 let backs = crate::list::thin::wait_recordings(&recordings);
-                let title_ptrs: Vec<This> = title_lists.into_iter().map(|p| p as This).collect();
-                execute_now(queue as This, &backs, &title_ptrs);
+                // `dlssfg::submitted(title_lists)` was already called
+                // synchronously in `execute()` before the title could reuse
+                // those front-list pointers.
+                execute_now(queue as This, &backs, &[]);
                 drop(recordings);
             }
             QueuedOp::Signal { queue, fence, value } => {
                 signal_now(queue as This, fence as This, value);
             }
-            QueuedOp::Wait { queue, fence, value } => {
-                wait_now(queue as This, fence as This, value);
+            QueuedOp::Wait {
+                queue,
+                fence,
+                value,
+                latch,
+            } => {
+                wait_now(queue as This, fence as This, value, Some(latch));
             }
         }));
         {
             let mut line = lock(&SUBMIT_LINE);
-            line.busy = false;
-            if line.ops.is_empty() {
-                SUBMIT_DRAINED.notify_all();
-            }
+            line.done_seq += 1;
+            SUBMIT_DRAINED.notify_all();
         }
         if ran.is_err() {
             crate::host::fail(format_args!("larp-submit worker panicked"));
@@ -879,19 +884,22 @@ fn submit_worker() {
 
 fn push_submit_op(op: QueuedOp) {
     let mut line = lock(&SUBMIT_LINE);
+    line.next_seq += 1;
     line.ops.push_back(op);
     SUBMIT_WAKE.notify_one();
 }
 
-/// Blocks until every queued async `Execute` / `Signal` / `Wait` has been
-/// processed by `larp-submit`. No-op when async submit is inactive.
+/// Blocks until every async `Execute` / `Signal` / `Wait` enqueued prior to
+/// this call has been processed by `larp-submit` (bounded by sequence number
+/// so future work on other queues cannot starve the waiter).
 pub(crate) fn drain_submit_line() {
     if !SUBMIT_LINE_ACTIVE.load(Ordering::Acquire) {
         return;
     }
     let _zone = larp_tracy::zone!("queue: drain async submit line");
     let mut line = lock(&SUBMIT_LINE);
-    while !line.ops.is_empty() || line.busy {
+    let target = line.next_seq;
+    while line.done_seq < target {
         line = SUBMIT_DRAINED.wait(line).unwrap_or_else(|e| e.into_inner());
     }
 }
@@ -947,11 +955,13 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     let title_lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
     if async_submit_on() {
         let recordings = crate::list::thin::enqueue_submitted(title_lists);
-        let title_ptrs = title_lists.iter().map(|&p| p as usize).collect();
+        // Snapshot upscaler inputs for frame generation synchronously while
+        // `title_lists` still identify this recording (before the title resets
+        // those front lists for the next frame).
+        crate::dlssfg::submitted(title_lists);
         push_submit_op(QueuedOp::Execute {
             queue: this as usize,
             recordings,
-            title_lists: title_ptrs,
         });
         return;
     }
@@ -1094,17 +1104,22 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
     if async_submit_on() {
+        // Register the fence wait latch before returning to the title so a
+        // subsequent CPU fence signal + rewind cannot be missed before
+        // `larp-submit` processes this op.
+        let latch = crate::fence::register_wait(fence, value);
         push_submit_op(QueuedOp::Wait {
             queue: this as usize,
             fence: fence as usize,
             value,
+            latch,
         });
         return S_OK;
     }
-    wait_now(this, fence, value)
+    wait_now(this, fence, value, None)
 }
 
-fn wait_now(this: This, fence: This, value: u64) -> HRESULT {
+fn wait_now(this: This, fence: This, value: u64, pre_latch: Option<Arc<AtomicBool>>) -> HRESULT {
     if !this.is_null() {
         let now = crate::fence::value(fence);
         // Whether the title uses this at all (the first calls).
@@ -1116,11 +1131,7 @@ fn wait_now(this: This, fence: This, value: u64) -> HRESULT {
         }
         #[cfg(feature = "diagnostics")]
         crate::capture::op(this as usize, || format!("WAIT queue kind {} for fence {fence:?} value {value} (now {now})", queue(this).kind));
-        let latch = if now < value {
-            Some(crate::fence::register_wait(fence, value))
-        } else {
-            None
-        };
+        let latch = pre_latch.or_else(|| (now < value).then(|| crate::fence::register_wait(fence, value)));
         let behind = {
             let mut held = lock(&queue(this).held);
             let behind = !held.is_empty()

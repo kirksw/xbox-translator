@@ -74,7 +74,10 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 }
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed_held::<Fence, _>(this, || {
-        crate::queue::drain_submit_line();
+        // Drain any async-submitted ops and settle in-flight host signals
+        // before freeing this fence so no deferred `Late::Signal` can
+        // dereference it.
+        crate::host::settle_for_fence();
     })
 }
 /// The title's call: the value.
@@ -110,11 +113,17 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         return S_OK;
     }
     if event.is_null() {
+        drop(waiters);
+        // Drain any async-submitted `Execute`/`Signal` prefix first (even when
+        // `late()` is false, e.g. under `LARP_GPU_TIMING`).
+        crate::queue::drain_submit_line();
+        if fence.value.load(Ordering::Acquire) >= value {
+            return S_OK;
+        }
         // With submissions sent to the card and not waited for
         // (`crate::host::late`) the signal may be behind them: they are
         // settled, which sets it.
         if crate::host::late() {
-            drop(waiters);
             crate::host::settle_for_fence();
             if fence.value.load(Ordering::Acquire) >= value {
                 return S_OK;

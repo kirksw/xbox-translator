@@ -838,7 +838,17 @@ extern "system" fn thin_quad_mask(this: This, mask: u64) {
 
 extern "system" fn thin_barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     if !barriers.is_null() && count > 0 {
-        front(this).put_with(OP_BARRIER, &[u64::from(count)], &[bytes_of(barriers, count as usize)]);
+        let mut encoded = Vec::with_capacity(count as usize * 4);
+        for i in 0..(count as usize) {
+            // SAFETY: caller passes `count` valid `Barrier` entries; `encode`
+            // reads only active fields for each barrier kind.
+            encoded.extend_from_slice(&unsafe { Barrier::encode(barriers.add(i)) });
+        }
+        front(this).put_with(
+            OP_BARRIER,
+            &[u64::from(count)],
+            &[bytes_of(encoded.as_ptr(), encoded.len())],
+        );
     }
     0
 }
@@ -1223,7 +1233,12 @@ fn translate(list: This, stream: &[u64], abandoned: impl Fn() -> bool) -> bool {
             OP_SET_PIPELINE => super::set_pipeline(list, w[0] as This),
             OP_QUAD_MASK => state::quad_mask(list, w[0]),
             OP_BARRIER => {
-                let _ = super::barrier(list, w[0] as u32, at_or(w, 1));
+                let count = w[0] as usize;
+                let mut decoded = Vec::with_capacity(count);
+                for k in 0..count {
+                    decoded.push(Barrier::decode(&w[1 + k * 4..1 + (k + 1) * 4]));
+                }
+                let _ = super::barrier(list, count as u32, decoded.as_ptr());
             }
             OP_BARRIER_GROUPS => {
                 let packed_count = w[0] as u32;
