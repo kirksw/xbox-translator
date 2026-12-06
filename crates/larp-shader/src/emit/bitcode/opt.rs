@@ -3953,7 +3953,7 @@ impl Module {
 }
 
 #[cfg(test)]
-mod tests {
+mod sink_tests {
     use super::*;
 
     struct Kit {
