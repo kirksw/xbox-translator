@@ -95,6 +95,8 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     kept: Vec<Mutex<Option<ID3D12Resource>>>,
+    /// Set if any dynamic slot (`>= dynamic_base`) has ever stored a resource in `kept`.
+    dynamic_kept: std::sync::atomic::AtomicBool,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -649,6 +651,7 @@ impl HostHeap {
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
             next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
+            dynamic_kept: std::sync::atomic::AtomicBool::new(false),
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides_held: if strides.is_some() {
@@ -1631,12 +1634,14 @@ impl HostHeap {
         // A list's slots keep nothing (the list holds what they show): what
         // another user of the slots kept goes here, not when the slot is
         // next written.
-        let from = (self.dynamic_base + at) as usize;
-        let to = from + end.saturating_sub(at as usize);
-        for slot in self.kept.get(from..to).into_iter().flatten() {
-            let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(old) = old {
-                crate::host::retire(old);
+        if self.dynamic_kept.load(std::sync::atomic::Ordering::Acquire) {
+            let from = (self.dynamic_base + at) as usize;
+            let to = from + end.saturating_sub(at as usize);
+            for slot in self.kept.get(from..to).into_iter().flatten() {
+                let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(old) = old {
+                    crate::host::retire(old);
+                }
             }
         }
     }
@@ -1715,6 +1720,9 @@ impl HostHeap {
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
+        if index >= self.dynamic_base && resource.is_some() {
+            self.dynamic_kept.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(slot) = self.kept.get(index as usize) {
             let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
             // A running submission may still read the old resource through
@@ -1734,6 +1742,9 @@ impl HostHeap {
         use windows::core::Interface;
         #[cfg(feature = "diagnostics")]
         crate::host::shown_after_let_go(resource, index, "kept by the slot");
+        if index >= self.dynamic_base {
+            self.dynamic_kept.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(slot) = self.kept.get(index as usize) {
             let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
             if kept.as_ref().is_some_and(|k| k.as_raw() == resource.as_raw()) {

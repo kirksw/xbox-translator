@@ -245,6 +245,19 @@ fn bound_to() -> Option<usize> {
     *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
 }
 
+/// Minimum logical P-core threads required for automatic affinity pinning.
+/// 4P-core mobile hybrid CPUs (8 P-threads) oversubscribe 8 recording threads
+/// plus render/submit/layer threads; 6P-core (12 P-threads) and 8P-core (16
+/// P-threads) desktop CPUs have enough P-threads to avoid spilling onto E-cores.
+const AUTO_BIND_MIN_LOGICAL_CPUS: u32 = 10;
+
+fn should_bind_better(wanted: u64, allowed: u64, explicit_fast: bool) -> bool {
+    if wanted == 0 || wanted == allowed {
+        return false;
+    }
+    explicit_fast || wanted.count_ones() >= AUTO_BIND_MIN_LOGICAL_CPUS
+}
+
 fn chosen() -> Option<usize> {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
@@ -263,6 +276,16 @@ fn chosen() -> Option<usize> {
         tracing::info!(
             processors = listed(allowed as u64),
             "thread placement: the host's cores are all alike to the process; nothing is bound"
+        );
+        return None;
+    }
+    let explicit_fast = std::env::var("LARP_CORES")
+        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("fast"));
+    if !should_bind_better(wanted, allowed as u64, explicit_fast) {
+        tracing::info!(
+            better = listed(wanted),
+            free = listed(allowed as u64),
+            "thread placement: fewer than 10 better logical CPUs (e.g. 4P-core hybrid); leaving threads free across all processors (set LARP_CORES=fast to force pinning)"
         );
         return None;
     }
@@ -509,5 +532,39 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processthreads-*",
         ],
         exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+    }
+}
+
+
+#[cfg(test)]
+mod hybrid_cutoff_tests {
+    use super::*;
+
+    #[test]
+    fn auto_free_targets_4p_hybrid_only_and_honors_explicit_fast() {
+        // 4P+8E mobile hybrid (8 logical P-threads, 16 total): auto-free unless LARP_CORES=fast.
+        let mask_4p: u64 = 0x00FF;
+        let mask_16: u64 = 0xFFFF;
+        assert!(!should_bind_better(mask_4p, mask_16, false));
+        assert!(should_bind_better(mask_4p, mask_16, true));
+
+        // Exact cutoff boundary at AUTO_BIND_MIN_LOGICAL_CPUS = 10: 9 auto-frees, 10 binds.
+        let mask_9: u64 = (1u64 << 9) - 1;
+        let mask_10: u64 = (1u64 << 10) - 1;
+        assert!(!should_bind_better(mask_9, mask_16, false));
+        assert!(should_bind_better(mask_9, mask_16, true));
+        assert!(should_bind_better(mask_10, mask_16, false));
+
+        // 6P+4E desktop hybrid (12 logical P-threads, 16 total): stays pinned to P-cores.
+        let mask_6p: u64 = 0x0FFF;
+        assert!(should_bind_better(mask_6p, mask_16, false));
+
+        // 8P+8E desktop hybrid (16 logical P-threads, 24 total): stays pinned to P-cores.
+        let mask_8p: u64 = 0xFFFF;
+        let mask_24: u64 = 0xFF_FFFF;
+        assert!(should_bind_better(mask_8p, mask_24, false));
+
+        // Uniform CPU (wanted == allowed): never binds.
+        assert!(!should_bind_better(mask_16, mask_16, true));
     }
 }
