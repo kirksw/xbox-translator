@@ -236,7 +236,7 @@ struct SmallWrite {
     at: u64,
     len: usize,
     scratch_off: usize,
-    seq: u32,
+    seq: u64,
 }
 
 /// Returns whether `[from, to)` intersects any sorted, disjoint range in `skip`.
@@ -298,6 +298,7 @@ struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
     pending_small: Vec<SmallWrite>,
+    next_seq: u64,
     scratch: Vec<u8>,
     block_buf: Vec<u8>,
     staging: Staging,
@@ -321,6 +322,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
     pending_small: Vec::new(),
+    next_seq: 0,
     scratch: Vec::new(),
     block_buf: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
@@ -502,7 +504,8 @@ impl Feed {
             if let Some(model) = &mut self.model {
                 model[from - start..to - start].copy_from_slice(&self.scratch[scratch_off..scratch_off + byte_len]);
             }
-            let seq = self.pending_small.len() as u32;
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1);
             self.pending_small.push(SmallWrite { at: (from - start) as u64, len: byte_len, scratch_off, seq });
             QUEUED.store(true, Ordering::Release);
             return Ok(());
@@ -1825,9 +1828,11 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
                 None => {
                     no_upload_memory();
                     let mut guard = feed();
-                    guard.pending_small.clear();
-                    guard.scratch.clear();
-                    QUEUED.store(false, Ordering::Release);
+                    // Preserve `pending_small` and `scratch` (including writes
+                    // accepted from other threads during unlocked `want.make()`)
+                    // so the next submission retries flushing them once staging
+                    // memory is reclaimed.
+                    QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
                     let queued = std::mem::take(&mut guard.queued);
                     for q in &queued {
                         guard.staging.taken(q.arena, number);
@@ -1923,5 +1928,17 @@ mod coalesce_tests {
         assert_eq!((blocks[1].0, blocks[1].1), (620, 684));
         assert_eq!(blocks[1].2.iter().map(|w| w.seq).collect::<Vec<_>>(), vec![3, 4]);
         assert_eq!((blocks[2].0, blocks[2].1), (2000, 2016));
+    }
+
+    #[test]
+    fn monotonic_seq_preserves_order_after_partial_flush_retry() {
+        let heap_start = 0x1000_0000usize;
+        let writes = vec![
+            SmallWrite { at: 0, len: 64, scratch_off: 0, seq: 3 },
+            SmallWrite { at: 0, len: 64, scratch_off: 64, seq: 4 },
+        ];
+        let blocks = coalesce_spans(writes, heap_start, &[], 512);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].2.iter().map(|w| w.seq).collect::<Vec<_>>(), vec![3, 4]);
     }
 }

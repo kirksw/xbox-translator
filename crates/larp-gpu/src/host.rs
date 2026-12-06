@@ -8960,7 +8960,7 @@ impl Host {
             }
         }
         if last > 0 {
-            FINISHED.store(last, Ordering::Release);
+            FINISHED.fetch_max(last, Ordering::Release);
             presents_landed(last);
         }
         self.log_messages();
@@ -10253,7 +10253,7 @@ impl Host {
         }
         let _ = &firsts;
         crate::cardzones::layers_unread();
-        FINISHED.store(this_submission, Ordering::Release);
+        FINISHED.fetch_max(this_submission, Ordering::Release);
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);

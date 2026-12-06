@@ -204,6 +204,9 @@ const ACCESS_IMAGE: u32 =
 /// DEPTH_STENCIL_WRITE (with DEPTH_STENCIL_READ), RESOLVE_DEST. The other
 /// access bits are a buffer's, which has no layout.
 const LAYOUTS: [u32; 5] = [0x80 | 0x400 | 0x800 | 0x10, 0x80 | 0x800 | 0x40 | 0x2000 | 0x10000, 0x8, 0x20 | 0x40, 0x1000];
+/// Texture access bits permitted in `D3D12_BARRIER_LAYOUT_COMMON`
+/// (`SHADER_RESOURCE | COPY_DEST | COPY_SOURCE | UNORDERED_ACCESS`).
+const LAYOUT_COMMON_ACCESS: u32 = LAYOUTS[0];
 
 /// The most groups a title call has (its batch holds 256), and records of
 /// one kind (1,024).
@@ -518,20 +521,24 @@ impl Global {
     /// (Microsoft's D3D12EnhancedBarriers.md, "Global Barriers"; the debug
     /// layer's id 1331, and the list does not close): the accesses a
     /// texture can be given, before and after together, must be ones a
-    /// single layout allows ([`LAYOUTS`]; that this is the runtime's test
-    /// is read from its two refusals, DEPTH_STENCIL_WRITE to
-    /// SHADER_RESOURCE and the rule for COMMON, not from the
-    /// specification). Any access before (COMMON) goes with any after
-    /// alone, and NO_ACCESS is no global barrier's.
+    /// single layout allows ([`LAYOUTS`]). `before == COMMON` only goes
+    /// with `after == COMMON`; `after == COMMON` with non-`COMMON` `before`
+    /// requires `before`'s texture access bits to be allowed by
+    /// `LAYOUT_COMMON` ([`LAYOUT_COMMON_ACCESS`]); and `NO_ACCESS` is no
+    /// global barrier's.
     fn global_takes(&self) -> bool {
         let [before, after] = self.access;
-        if before == ACCESS_COMMON || after == ACCESS_COMMON {
-            return after == ACCESS_COMMON && before != ACCESS_NO_ACCESS;
+        if before == ACCESS_COMMON && after == ACCESS_COMMON {
+            return true;
         }
-        if before == ACCESS_NO_ACCESS || after == ACCESS_NO_ACCESS {
+        if before == ACCESS_COMMON || before == ACCESS_NO_ACCESS || after == ACCESS_NO_ACCESS {
             return false;
         }
-        let textures = (before | after) & LAYOUTS.iter().fold(0, |all, l| all | l);
+        let all_textures = LAYOUTS.iter().fold(0, |all, l| all | l);
+        if after == ACCESS_COMMON {
+            return (before & all_textures) & !LAYOUT_COMMON_ACCESS == 0;
+        }
+        let textures = (before | after) & all_textures;
         LAYOUTS.iter().any(|layout| textures & !layout == 0)
     }
 
@@ -2018,5 +2025,44 @@ mod water_barrier_tests {
         assert_eq!(r.kept.len(), 2);
         assert_eq!(r.kept[1].sync, [SYNC_COMPUTE_SHADING, SYNC_ALL]);
         assert_eq!(r.kept[1].access, [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]);
+    }
+
+    #[test]
+    fn host_access_widens_non_common_texture_before_to_common() {
+        let mut r = Read::default();
+        r.take(Global { sync: [SYNC_DEPTH_STENCIL, SYNC_NONE], access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_NO_ACCESS] });
+        r.take(Global { sync: [SYNC_RENDER_TARGET, SYNC_NONE], access: [ACCESS_RENDER_TARGET, ACCESS_NO_ACCESS] });
+        r.take(Global { sync: [SYNC_COMPUTE_SHADING, SYNC_NONE], access: [ACCESS_UNORDERED_ACCESS, ACCESS_NO_ACCESS] });
+        r.host_access();
+
+        assert_eq!(r.kept[0], Global { sync: [SYNC_DEPTH_STENCIL, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] });
+        assert_eq!(r.kept[1], Global { sync: [SYNC_RENDER_TARGET, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] });
+        assert_eq!(
+            r.kept[2],
+            Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON] }
+        );
+    }
+
+    #[test]
+    fn every_wait_global_for_passes_global_takes() {
+        let waits = [
+            ("ClampAfter", Wait::ClampAfter),
+            ("BufferCopyBefore", Wait::BufferCopyBefore),
+            ("TextureCopyBefore", Wait::TextureCopyBefore),
+            ("CopyBetween", Wait::CopyBetween),
+            ("BufferCopyAfter", Wait::BufferCopyAfter),
+            ("TextureCopyAfter", Wait::TextureCopyAfter),
+        ];
+        for scoped in [false, true] {
+            for raytracing in [false, true] {
+                for (name, w) in waits {
+                    let g = w.global_for(scoped, raytracing);
+                    assert!(
+                        g.global_takes(),
+                        "Wait::{name} (scoped={scoped}, raytracing={raytracing}) failed global_takes: {g:?}"
+                    );
+                }
+            }
+        }
     }
 }
