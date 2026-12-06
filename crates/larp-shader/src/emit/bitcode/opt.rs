@@ -723,7 +723,7 @@ impl Module {
     }
 
     /// An integer constant's width and value (the bits of that width).
-    pub(super) fn int_k(&self, v: V) -> Option<(u32, u64)> {
+    pub(crate) fn int_k(&self, v: V) -> Option<(u32, u64)> {
         let V::Const(i) = v else { return None };
         let (ty, Const::Int(x)) = self.consts.get(i as usize)? else {
             return None;
@@ -1190,6 +1190,86 @@ impl Module {
                         None
                     }
                     _ => None,
+                }
+            }
+            Op::Call(f, ref args) => {
+                let (is_bin, is_tert) = {
+                    let name = self.funcs[f as usize].name.as_str();
+                    (
+                        name == "dx.op.binary.i32" && args.len() == 3,
+                        name == "dx.op.tertiary.i32" && args.len() == 4,
+                    )
+                };
+                if is_bin {
+                    let (op_v, a, b) = (args[0], args[1], args[2]);
+                    let (_, op) = self.int_k(op_v)?;
+                    if !matches!(op, 37..=40) {
+                        return None;
+                    }
+                    if a == b {
+                        return Some(a);
+                    }
+                    let (ka, kb) = (
+                        self.int_k(a).map(|k| k.1 as u32),
+                        self.int_k(b).map(|k| k.1 as u32),
+                    );
+                    if let (Some(x), Some(y)) = (ka, kb) {
+                        let r = match op {
+                            37 => (x as i32).max(y as i32) as u32,
+                            38 => (x as i32).min(y as i32) as u32,
+                            39 => x.max(y),
+                            _ => x.min(y),
+                        };
+                        return Some(self.i32(r));
+                    }
+                    let (abs, dyn_v) = match (ka, kb) {
+                        (Some(k), None) => (k, b),
+                        (None, Some(k)) => (k, a),
+                        _ => return None,
+                    };
+                    let smin = i32::MIN as u32;
+                    let smax = i32::MAX as u32;
+                    match (op, abs) {
+                        (37, k) if k == smax => Some(self.i32(smax)),
+                        (37, k) if k == smin => Some(dyn_v),
+                        (38, k) if k == smin => Some(self.i32(smin)),
+                        (38, k) if k == smax => Some(dyn_v),
+                        (39, u32::MAX) => Some(self.i32(u32::MAX)),
+                        (39, 0) => Some(dyn_v),
+                        (40, 0) => Some(self.i32(0)),
+                        (40, u32::MAX) => Some(dyn_v),
+                        _ => None,
+                    }
+                } else if is_tert {
+                    let (op_v, w, off, val) = (args[0], args[1], args[2], args[3]);
+                    let (_, op) = self.int_k(op_v)?;
+                    if !matches!(op, 51 | 52) {
+                        return None;
+                    }
+                    let (kw, ko, kv) = (
+                        self.int_k(w).map(|k| k.1 as u32),
+                        self.int_k(off).map(|k| k.1 as u32),
+                        self.int_k(val).map(|k| k.1 as u32),
+                    );
+                    if kw == Some(0) {
+                        return Some(self.i32(0));
+                    }
+                    if let (Some(wk), Some(ok), Some(v)) = (kw, ko, kv)
+                        && ok < 32
+                        && wk <= 32 - ok
+                    {
+                        let r = if wk == 32 {
+                            v
+                        } else if op == 51 {
+                            (((v << (32 - wk - ok)) as i32) >> (32 - wk)) as u32
+                        } else {
+                            (v << (32 - wk - ok)) >> (32 - wk)
+                        };
+                        return Some(self.i32(r));
+                    }
+                    None
+                } else {
+                    None
                 }
             }
             _ => None,
@@ -2233,7 +2313,17 @@ impl Module {
             Op::Cmp(p, a, b) => Key::Cmp(*p, *a, *b),
             Op::Select(c, t, f) => Key::Select(*c, *t, *f),
             Op::Extract(a, n) => Key::Extract(*a, *n),
-            Op::Call(f, args) => Key::Call(*f, args.clone()),
+            Op::Call(f, args) => {
+                if self.funcs[*f as usize].name == "dx.op.binary.i32"
+                    && args.len() == 3
+                    && self.int_k(args[0]).is_some_and(|(_, op)| matches!(op, 37..=40))
+                    && args[2] < args[1]
+                {
+                    Key::Call(*f, vec![args[0], args[2], args[1]])
+                } else {
+                    Key::Call(*f, args.clone())
+                }
+            }
             Op::Gep(ty, p, idx) => Key::Gep(*ty, *p, idx.clone()),
             Op::Load(p) => Key::Load(*p),
             _ => return None,
