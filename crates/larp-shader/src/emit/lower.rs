@@ -6910,7 +6910,7 @@ impl<'a> Lower<'a> {
         addr: Option<&Operand>,
         data: &[Operand],
         elements: &[(u32, u32)],
-    ) -> Option<(Option<V>, Vec<(u32, u32)>)> {
+    ) -> Option<(Option<V>, bool, Vec<(u32, u32)>)> {
         let StageIo::Cs(cs) = self.x.native.io else { return None };
         let p = self.x.p;
         let insts = &p.blocks[b].insts;
@@ -6981,6 +6981,22 @@ impl<'a> Lower<'a> {
             }
         }
         let pre_guard = self.guard(b, j).ok()?;
+        let group_threads =
+            u64::from(cs.threads[0]) * u64::from(cs.threads[1]) * u64::from(cs.threads[2]);
+        let host_wave = if super::host_uses_wave32() || self.console_lanes {
+            32u64
+        } else {
+            u64::from(self.wave())
+        };
+        if group_threads <= host_wave {
+            // Proven single host wave: `WaveIsFirstLane()` inside `pre_guard`
+            // elects strictly one writer in the group even if lane 0 left EXEC.
+            return Some((pre_guard, true, out));
+        }
+        // Multi-wave group: keep a single unique writer across the entire group
+        // (`flat == 0`). In the entry block (`b == 0`) every thread uniformly
+        // reaches the block so omitting `pre_guard` still initializes LDS even
+        // when lane 0 exited EXEC early; in non-entry blocks keep `pre_guard`.
         let flat = if self.console_lanes {
             self.s.flags |= flags::WAVE_OPS;
             self.console_thread()
@@ -6990,11 +7006,15 @@ impl<'a> Lower<'a> {
         };
         let (c, zero) = (self.cur, self.s.m.i32(0));
         let is_first = self.s.m.cmp(c, pred::EQ, flat, zero);
-        let elected = match pre_guard {
-            Some(g) => self.s.m.bin(c, Bin::And, g, is_first),
-            None => is_first,
+        let elected = if b == 0 {
+            is_first
+        } else {
+            match pre_guard {
+                Some(g) => self.s.m.bin(c, Bin::And, g, is_first),
+                None => is_first,
+            }
         };
-        Some((Some(elected), out))
+        Some((Some(elected), false, out))
     }
 
     /// LDS (thread-group shared memory) and `ds_swizzle`.
@@ -7277,15 +7297,28 @@ impl<'a> Lower<'a> {
             } else {
                 return Err("an LDS write of bytes or halves");
             };
-            if let Some((pre_guard, constants)) = self.first_thread_init(b, i, addr.as_ref(), data, &elements) {
-                let at = self.begin_guarded(pre_guard);
+            if let Some((pre_guard, use_wave_first, constants)) =
+                self.first_thread_init(b, i, addr.as_ref(), data, &elements)
+            {
+                let at_pre = self.begin_guarded(pre_guard);
+                let at_first = if use_wave_first {
+                    self.s.flags |= flags::WAVE_OPS;
+                    let first =
+                        self.s.op(self.cur, "waveIsFirstLane", Attr::NoUnwind, self.s.t.i1, 110, &[]);
+                    Some(self.begin_guarded(Some(first)))
+                } else {
+                    None
+                };
                 for (bytes, x) in constants {
                     let (index, x) = (self.s.m.i32(bytes / 4), self.s.m.i32(x));
                     let lds = self.s.lds();
                     let ptr = self.s.m.element(self.cur, lds, index);
                     self.s.m.store(self.cur, ptr, x);
                 }
-                self.end_guarded(at, &[]);
+                if let Some(at_first) = at_first {
+                    self.end_guarded(at_first, &[]);
+                }
+                self.end_guarded(at_pre, &[]);
                 return Ok(());
             }
             let mut stores = Vec::new();

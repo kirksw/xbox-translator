@@ -668,11 +668,24 @@ fn emit_forms(
         && native.stage == HwStage::Cs
         && native.wave64
         && host_uses_wave32()
-        && lower::wave_local(p, st).is_ok()
     {
-        let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
-        if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
-            return local.map(|(shader, _)| shader);
+        match lower::wave_local(p, st) {
+            Ok(()) => {
+                let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
+                    return local.map(|(shader, _)| shader);
+                }
+                eprintln!(
+                    "larp-shader: LocalWaves rule {:016x} fell back after emit_program",
+                    by_hash::hash(c),
+                );
+            }
+            Err(why) => {
+                eprintln!(
+                    "larp-shader: LocalWaves rule {:016x} rejected by wave_local() ({why:?}); falling back",
+                    by_hash::hash(c),
+                );
+            }
         }
     }
     let original = emit_program(c, native, p, st, io, res);
