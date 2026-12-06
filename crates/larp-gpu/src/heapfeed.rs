@@ -1806,6 +1806,16 @@ fn lie_line(frames: f64) {
     );
 }
 
+/// Set when `drain_for_send` hit upload-staging OOM and left unflushed writes
+/// in `pending_small`; consumed by `Host::submit` so ordinary concurrent
+/// producer writes never trigger a spurious full-flight settle.
+static INCOMPLETE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the last `drain_for_send` hit staging OOM and needs a settle+retry.
+pub(crate) fn take_incomplete() -> bool {
+    INCOMPLETE.swap(false, Ordering::AcqRel)
+}
+
 /// Whether copies wait for a submission ([`send`]).
 pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
@@ -1833,6 +1843,9 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
                     // so the next submission retries flushing them once staging
                     // memory is reclaimed.
                     QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
+                    if !guard.pending_small.is_empty() {
+                        INCOMPLETE.store(true, Ordering::Release);
+                    }
                     let queued = std::mem::take(&mut guard.queued);
                     for q in &queued {
                         guard.staging.taken(q.arena, number);

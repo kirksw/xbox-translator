@@ -10056,7 +10056,7 @@ impl Host {
                 crate::heapfeed::send(self, this_submission);
             }
         }
-        if crate::heapfeed::queued() {
+        if crate::heapfeed::take_incomplete() {
             // Staging allocation failed partway and left unflushed writes in
             // `pending_small`: settle in-flight submissions to reclaim upload
             // arenas and retry once before this submission executes.
