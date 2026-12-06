@@ -229,6 +229,94 @@ pub(crate) fn entries_of_image(header: &[u8; 8], words: &[u8], out: &mut Vec<u32
     count
 }
 
+/// The bytes of persistent table `i`'s layout that decide its entries, read
+/// once as [`entries`] reads them (header at +8..+16: slot count at +8..+10
+/// and run lengths at +10, +11, +12, +13 and +15; then the entry words at
+/// +24 on). Returns `None` if persistent tables are not initialized, `i` is
+/// out of range, or its layout pointer is null.
+pub(crate) fn persistent_image(i: u32, header: &mut [u8; 8], words: &mut Vec<u8>) -> Option<()> {
+    let layout = *persistent()?.layouts.get(i as usize)?;
+    if layout == 0 {
+        return None;
+    }
+    // SAFETY: a layout the title's persistent table object names, title data
+    // that lives as long as the object; the header first, then as many words
+    // as it says.
+    unsafe {
+        std::ptr::copy_nonoverlapping((layout + 8) as *const u8, header.as_mut_ptr(), 8);
+        let n = usize::from(header[2])
+            + usize::from(header[3])
+            + usize::from(header[4])
+            + usize::from(header[5])
+            + usize::from(header[7]);
+        words.clear();
+        words.reserve(n * 4);
+        std::ptr::copy_nonoverlapping((layout + 24) as *const u8, words.as_mut_ptr(), n * 4);
+        words.set_len(n * 4);
+    }
+    Some(())
+}
+
+/// Whether persistent table `i`'s layout reads now as the image
+/// [`persistent_image`] took of it before (`header`, `words`). Returns
+/// `false` if persistent tables are not initialized, `i` is out of range,
+/// or its layout pointer is null.
+pub(crate) fn persistent_same(i: u32, header: &[u8; 8], words: &[u8]) -> bool {
+    let Some(&layout) = persistent().and_then(|p| p.layouts.get(i as usize)) else {
+        return false;
+    };
+    if layout == 0 {
+        return false;
+    }
+    // SAFETY: as in [`persistent_image`]: the header, then as many words as
+    // it says.
+    unsafe {
+        let now = ((layout + 8) as *const [u8; 8]).read_unaligned();
+        if now[0..2] != header[0..2] || now[2..6] != header[2..6] || now[7] != header[7] {
+            return false;
+        }
+        let n = usize::from(now[2])
+            + usize::from(now[3])
+            + usize::from(now[4])
+            + usize::from(now[5])
+            + usize::from(now[7]);
+        n * 4 == words.len() && std::slice::from_raw_parts((layout + 24) as *const u8, n * 4) == words
+    }
+}
+
+/// [`entries`] of a persistent layout from the bytes [`persistent_image`]
+/// read of it.
+pub(crate) fn entries_of_persistent_image(header: &[u8; 8], words: &[u8], out: &mut Vec<u32>) -> u32 {
+    let count = u32::from(u16::from_le_bytes([header[0], header[1]]));
+    let runs = [
+        (SRV, u32::from(header[2]) + u32::from(header[3])),
+        (UAV, u32::from(header[4]) + u32::from(header[5])),
+        (CBV, u32::from(header[7])),
+    ];
+    out.reserve(words.len() / 4);
+    let mut at = words.chunks_exact(4);
+    for (class, n) in runs {
+        for _ in 0..n {
+            let Some(w) = at.next() else { return count };
+            let word = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+            let k = word >> 16 & 0x3FF;
+            if k >= count {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(
+                        k,
+                        count,
+                        "descriptor tables: a layout names an entry past the table's size; left out (said once)"
+                    )
+                });
+                continue;
+            }
+            out.push(k | class << CLASS_SHIFT);
+        }
+    }
+    count
+}
+
 /// The front end's place of the title's array of persistent table objects
 /// ([`persistent_tables`]): the array's address, its count, the address of
 /// the byte that says they are made, and in an object the offsets of the
