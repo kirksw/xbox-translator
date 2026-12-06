@@ -1351,6 +1351,21 @@ enum Source {
 /// views when the list's refreshes are emptied (a title copy,
 /// `HostList::refresh_key`); the textures' when a texture of the list goes
 /// from another use to one that writes it (`HostList::texture_writes`).
+/// Direct-mapped per-list cache of recently resolved staged table-entry
+/// records (`Seen::repeat_get` / `Seen::repeat_put`), skipping `stage::quick_keeping`
+/// on repeated draws within the same host list, heap, live scope, and `stage::moved()`.
+const REPEAT_CACHE_SIZE: usize = 256;
+
+#[derive(Clone, Copy, Default)]
+struct RepeatEntry {
+    key: u64,
+    epoch: u32,
+    index: u32,
+    n: u32,
+    texture: bool,
+    carried: bool,
+}
+
 #[derive(Default)]
 struct Seen {
     /// The state's serial in the order of lists the bits stand under.
@@ -1380,6 +1395,11 @@ struct Seen {
     buffers_emptied: u64,
     textures_emptied: u64,
     objects_emptied: u64,
+    /// Recording-list-local repeat-record cache (O(1) invalidated via `repeat_gen`).
+    repeat_heap: usize,
+    repeat_moved: u64,
+    repeat_gen: u32,
+    repeat: Vec<RepeatEntry>,
 }
 
 /// What a later use of a view made readable needs in the same list
@@ -1428,6 +1448,72 @@ impl Seen {
         self.buffers_emptied += 1;
         self.textures_emptied += 1;
         self.objects_emptied += 1;
+        self.invalidate_repeat();
+    }
+
+    #[inline]
+    fn invalidate_repeat(&mut self) {
+        self.repeat_gen = self.repeat_gen.wrapping_add(1);
+        if self.repeat_gen == 0 {
+            self.repeat_gen = 1;
+            self.repeat.fill(RepeatEntry::default());
+        }
+    }
+
+    #[inline]
+    fn sync_repeat(&mut self, heap_key: usize, moved: u64) {
+        if self.repeat_heap != heap_key || self.repeat_moved != moved {
+            self.repeat_heap = heap_key;
+            self.repeat_moved = moved;
+            self.invalidate_repeat();
+        }
+    }
+
+    #[inline]
+    fn repeat_slot(key: u64) -> usize {
+        let h = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        ((h ^ (h >> 32)) as usize) & (REPEAT_CACHE_SIZE - 1)
+    }
+
+    #[inline]
+    fn repeat_get(&mut self, heap_key: usize, moved: u64, key: u64) -> Option<RepeatEntry> {
+        self.sync_repeat(heap_key, moved);
+        if self.repeat.is_empty() {
+            return None;
+        }
+        let e = self.repeat[Self::repeat_slot(key)];
+        (e.epoch == self.repeat_gen && e.key == key).then_some(e)
+    }
+
+    #[inline]
+    fn repeat_put(
+        &mut self,
+        heap_key: usize,
+        moved: u64,
+        key: u64,
+        index: u32,
+        n: usize,
+        texture: bool,
+        carried: bool,
+    ) {
+        self.sync_repeat(heap_key, moved);
+        if self.repeat.is_empty() {
+            self.repeat = vec![RepeatEntry::default(); REPEAT_CACHE_SIZE];
+            if self.repeat_gen == 0 {
+                self.repeat_gen = 1;
+            }
+        }
+        let Ok(n32) = u32::try_from(n) else {
+            return;
+        };
+        self.repeat[Self::repeat_slot(key)] = RepeatEntry {
+            key,
+            epoch: self.repeat_gen,
+            index,
+            n: n32,
+            texture,
+            carried,
+        };
     }
 
     /// Before a bind of `list`'s tables, the state live with serial `live`.
@@ -2305,7 +2391,7 @@ fn heap_pass(
         let swept = (n >= named)
             .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
         let handle = heap.handle(index);
-        let view = handle.and_then(|handle| host.mirror(index, handle, true));
+        let view = handle.and_then(|handle| host.mirror_for_pass(index, handle));
         let now = match (&view, handle) {
             (Some(view), Some(handle)) => {
                 // Every 64 views while the device lives (a cheap query).
@@ -6406,9 +6492,31 @@ impl State {
             // (Sized at its first bit: a build that carries every entry
             // fills none; readers take a missing word as clear.)
             built.found.clear();
+            #[cfg(not(feature = "diagnostics"))]
+            let fast_carry = self.mode.fast_draw
+                && in_place
+                && !emptied
+                && !opened
+                && matches!(described, Described::Transient(_));
             for i in 0..built.entries.len() {
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
+                // Fast batch-skip for unchanged carriable transient entries:
+                // avoids `snap` transmute, `was_bytes`, `carries`, and `flagged`
+                // work when the 32-byte record matches the previous build.
+                #[cfg(not(feature = "diagnostics"))]
+                if fast_carry
+                    && (e & CARRIABLE != 0)
+                    && k < whole
+                    && let Some(prev_rec) = built.records[i]
+                {
+                    // SAFETY: an entry of a transient table, whole in the view heap (`k < whole`).
+                    let cur_rec = unsafe { (handle(k) as *const [u64; 4]).read_unaligned() };
+                    if cur_rec == prev_rec {
+                        carried += 1;
+                        continue;
+                    }
+                }
                 // The entry of the list before, as that build left it: in
                 // `before` once exchanged, else (in place) where it is.
                 let prev_entry = if in_place {
@@ -7114,6 +7222,33 @@ impl State {
                 None => crate::descriptor::staged_record(handle),
             },
         };
+        // List-local repeat-record cache: skip `stage::quick_keeping` when the
+        // exact same table entry was already resolved in this list under the
+        // same heap, live scope, and `stage::moved()` generation.
+        let repeat_key = if staged_here && self.mode.fast_stand {
+            record.as_ref().and_then(crate::descriptor::Record::table_key)
+        } else {
+            None
+        };
+        let moved_now = if repeat_key.is_some() { stage::moved() } else { 0 };
+        if let Some(rk) = repeat_key
+            && let Some(hit) = self.seen.repeat_get(heap_key, moved_now, rk)
+            && self.seen.named.test(hit.n as usize)
+        {
+            let ready = self.seen.ready(list, hit.n as usize, kind, hit.texture);
+            if ready.is_some() || !read {
+                #[cfg(feature = "diagnostics")]
+                if let Some(r) = &record {
+                    self.repeat_checked(list, r, read && !hit.texture);
+                }
+                count_view(if hit.carried { Sight::Carried } else { Sight::Table });
+                count_view(Sight::Repeat);
+                count(staged_kind);
+                as_constants();
+                let lasts = ready.unwrap_or(Lasts::Counts);
+                return Some(Entry { word: hit.index, owed: ready.is_none(), lasts, own: Own::None });
+            }
+        }
         // (With the switch on, what the quick look found of a carried slot
         // is kept for the take below, in the same live scope.)
         let (quick, mut quicked) = match &record {
@@ -7132,6 +7267,9 @@ impl State {
             && let Some(n) = stage::numbered(q.index)
             && self.seen.named.test(n)
         {
+            if let Some(rk) = repeat_key {
+                self.seen.repeat_put(heap_key, moved_now, rk, q.index, n, q.texture, q.carried);
+            }
             let ready = self.seen.ready(list, n, kind, q.texture);
             if ready.is_some() || !read {
                 #[cfg(feature = "diagnostics")]
@@ -7192,6 +7330,19 @@ impl State {
                         }
                     }
                     let texture = crate::descriptor::host::is_texture_view(taken.view());
+                    if matches!(taken.found, Found::Table | Found::Carried)
+                        && let (Some(rk), Some(n)) = (repeat_key, n)
+                    {
+                        self.seen.repeat_put(
+                            heap_key,
+                            stage::moved(),
+                            rk,
+                            index,
+                            n,
+                            texture,
+                            matches!(taken.found, Found::Carried),
+                        );
+                    }
                     // (A view whose making noted something is made
                     // readable at every use: the note is counted so.)
                     if !n.is_some_and(|n| self.seen.ready(list, n, kind, texture).is_some())

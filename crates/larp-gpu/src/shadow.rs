@@ -4491,6 +4491,130 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
     }
 }
 
+/// Bounded speculative prewarm queue for registered `Plan::Mirrored` buffer
+/// copies, populated when the title writes a buffer view into a descriptor
+/// heap (`descriptor::host::make_from_known`) so first-use `CreateCommittedResource`
+/// runs off-thread outside `HEAP_PICKS` and `made_locks`.
+const PREWARM_CAP: usize = 256;
+
+struct PrewarmQueue {
+    items: Vec<(u64, u64)>,
+    last: (u64, u64),
+}
+
+static PREWARM: std::sync::OnceLock<Arc<(Mutex<PrewarmQueue>, std::sync::Condvar)>> = std::sync::OnceLock::new();
+
+fn prewarm_channel() -> &'static Arc<(Mutex<PrewarmQueue>, std::sync::Condvar)> {
+    PREWARM.get_or_init(|| {
+        let pair = Arc::new((
+            Mutex::new(PrewarmQueue {
+                items: Vec::with_capacity(64),
+                last: (0, 0),
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let worker_pair = pair.clone();
+        let _ = std::thread::Builder::new()
+            .name("larp-prewarm".into())
+            .spawn(move || prewarm_worker(worker_pair));
+        pair
+    })
+}
+
+fn prewarm_worker(pair: Arc<(Mutex<PrewarmQueue>, std::sync::Condvar)>) {
+    let (lock, cv) = &*pair;
+    let mut batch = Vec::with_capacity(64);
+    loop {
+        {
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while q.items.is_empty() {
+                q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
+            std::mem::swap(&mut batch, &mut q.items);
+        }
+        for (address, len) in batch.drain(..) {
+            prewarm_mirrored(address, len);
+        }
+    }
+}
+
+/// Non-blocking enqueue of a buffer range for speculative `Plan::Mirrored`
+/// host copy prewarming. Never blocks the caller (skips on contention or full
+/// queue) and never creates descriptors or touches `HEAP_PICKS`.
+pub(crate) fn enqueue_prewarm(address: u64, len: u64) {
+    if len == 0 || in_null_page(address) || crate::host::host().is_none() {
+        return;
+    }
+    let (lock, cv) = &**prewarm_channel();
+    let Ok(mut q) = lock.try_lock() else {
+        return;
+    };
+    if q.items.len() >= PREWARM_CAP || q.last == (address, len) {
+        return;
+    }
+    q.last = (address, len);
+    q.items.push((address, len));
+    if q.items.len() == 1 {
+        cv.notify_one();
+    }
+}
+
+/// Speculatively creates a `Plan::Mirrored` host copy for a registered title
+/// buffer covering `[address, address + len)` if none exists yet.
+///
+/// Safety invariants:
+/// - Registered buffers only (never falls through to `missed`/`loose`).
+/// - Skips `Plan::Uploaded`, `Plan::Owned` (which clears one-time upload flags),
+///   and `Plan::Fed`.
+/// - Creates the D3D12 resource completely unlocked, then revalidates the
+///   buffer table entry under the write lock before publishing.
+fn prewarm_mirrored(address: u64, len: u64) {
+    let _zone = larp_tracy::zone_fine!("shadow: prewarm mirrored");
+    let Some(end) = address.checked_add(len.max(1)) else {
+        return;
+    };
+    let (key, seen) = {
+        let map = buffers();
+        let Some(key) = holding(&map, address, end) else {
+            return;
+        };
+        let entry = &map[&key];
+        if entry.shadow.is_some() {
+            return;
+        }
+        let bytes = entry.end - key.0;
+        // Only prewarm plain `Plan::Mirrored` buffers.
+        if entry.object.as_ref().is_some_and(|o| o.in_class())
+            || crate::regions::owned(key.0 as usize, bytes as usize)
+            || (crate::regions::in_graphics_heap(key.0 as usize, (key.0 + bytes) as usize)
+                && crate::heapfeed::feeding(key.0, bytes))
+        {
+            return;
+        }
+        (key, Seen::of(entry))
+    };
+    let bytes = seen.end - key.0;
+    let Some(copy) = mirrored(key.0, bytes).map(Arc::new) else {
+        return;
+    };
+    let mut map = buffers_mut();
+    let valid = holding(&map, address, end) == Some(key)
+        && map
+            .get(&key)
+            .is_some_and(|e| seen.holds(e) && e.shadow.is_none());
+    if !valid {
+        drop(map);
+        lost(copy);
+        return;
+    }
+    map.get_mut(&key).unwrap().shadow = Some(copy.clone());
+    drop(map);
+    if copy.card.is_some() {
+        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));
+    }
+    note_small(&copy);
+}
+
 /// A copy [`lookup`] made and did not store, let go with no lock of the
 /// table held (counted, diagnostics builds). The fed heap's copy is not
 /// lost: the feed holds it.

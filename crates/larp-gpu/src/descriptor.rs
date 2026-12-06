@@ -1511,6 +1511,15 @@ pub(crate) struct Record {
     pub(crate) carried: [u32; 5],
 }
 
+impl Record {
+    /// Non-zero `(generation, i)` key for table-entry records (`generation >> KIND_SHIFT == 0`).
+    #[inline]
+    pub(crate) fn table_key(&self) -> Option<u64> {
+        (self.generation >> KIND_SHIFT == 0 && self.generation != 0)
+            .then(|| u64::from(self.generation) << 32 | u64::from(self.i))
+    }
+}
+
 /// The record at `handle` (a slot of a view heap), if it names a view that
 /// is no constant buffer view (those name host memory of the draw's own):
 /// what a staged view is found by (`stage`).

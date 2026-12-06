@@ -238,8 +238,11 @@ pub(crate) enum By {
     /// The title's write of the slot's record (a device call that makes or
     /// copies a view), on the thread that writes.
     Write,
-    /// A draw that reads the slot through a table, or a pass for one.
+    /// A draw that reads the slot through a table.
     Draw,
+    /// The per-frame heap buffer views pass (`draw.rs`): suppresses
+    /// re-marking unchanged buffer-slot membership for the next pass.
+    Pass,
     /// A submission's drain, after the fills it sends ahead of its lists
     /// (`super::mirror_now`).
     Drain,
@@ -1874,7 +1877,7 @@ impl HostHeap {
     /// Records what title slot `index` now holds for shaders that pick
     /// buffers from the heap: its element stride in the table, and whether
     /// it is a buffer view at all. (Under the slot's make stripe.)
-    fn note_buffer(&self, index: u32, view: Option<&View>) {
+    fn note_buffer(&self, index: u32, view: Option<&View>, mark_same_member: bool) {
         if self.sampler {
             return;
         }
@@ -1925,9 +1928,12 @@ impl HostHeap {
         }
         // A buffer view written over a buffer view: no change of
         // membership (transitions are made under the stripe and the set's
-        // lock), only the mark.
+        // lock), only the mark (suppressed for the heap pass's own mirror so
+        // the next frame's pass does not unnecessarily re-visit the slot).
         if fast && stride.is_some() && member {
-            self.mark_changed(index, true);
+            if mark_same_member {
+                self.mark_changed(index, true);
+            }
             return;
         }
         let was = {
@@ -2222,6 +2228,12 @@ impl HostHeap {
         self.mirror_by(index, handle, if for_draw { By::Draw } else { By::Write })
     }
 
+    /// [`HostHeap::mirror_by`] for the per-frame heap buffer views pass
+    /// ([`By::Pass`]): avoids re-marking unchanged buffer-slot membership.
+    pub(crate) fn mirror_for_pass(&self, index: u32, handle: u64) -> Option<View> {
+        self.mirror_by(index, handle, By::Pass)
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws ([`By::Draw`]), which also copy their
@@ -2272,7 +2284,8 @@ impl HostHeap {
         known: Option<(u64, &'k View)>,
     ) -> Option<std::borrow::Cow<'k, View>> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
-        let for_draw = by == By::Draw;
+        let for_draw = matches!(by, By::Draw | By::Pass);
+        let mark_same_member = by != By::Pass;
         // Diagnostics: the title slots device calls write (they must lie
         // below the host's own regions).
         #[cfg(feature = "diagnostics")]
@@ -2421,14 +2434,14 @@ impl HostHeap {
                 self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
                 self.set_null_kind(index, if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV });
                 self.make_null(index);
-                self.note_buffer(index, None);
+                self.note_buffer(index, None, mark_same_member);
                 crate::texevents::not_shown(handle);
                 // Forgotten by the registry (shown and lingering), under
                 // the stripe.
                 self.set_event_shown(index, false);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
-                self.note_buffer(index, None);
+                self.note_buffer(index, None, mark_same_member);
             } else if self.event_shown(index) {
                 // (A slot made null meanwhile whose record names no view
                 // now, which the registry may still know (a judgement, or a
@@ -2443,6 +2456,7 @@ impl HostHeap {
             }
             return None;
         };
+        let mut prewarm: Option<(u64, u64)> = None;
         if !again && prev_made == key {
             // The title wrote back the view the slot shows: a hold of the
             // slot for another record is over.
@@ -2499,7 +2513,7 @@ impl HostHeap {
                     self.set_event_shown(index, false);
                 }
             }
-            self.note_buffer(index, Some(&view));
+            self.note_buffer(index, Some(&view), mark_same_member);
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture gets its copy (`super::make_waiting`), or
@@ -2538,6 +2552,9 @@ impl HostHeap {
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            if later && view.is_buffer() {
+                prewarm = buffer_extent(&view);
+            }
             self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
@@ -2618,6 +2635,10 @@ impl HostHeap {
             if !skip_keep_none {
                 self.keep(index, kept.flatten());
             }
+        }
+        drop(_made_guard);
+        if let Some((base, width)) = prewarm {
+            crate::shadow::enqueue_prewarm(base, width);
         }
         Some(view)
     }
