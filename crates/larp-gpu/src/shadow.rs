@@ -4793,7 +4793,11 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
 
+#[cfg(test)]
+mod avx2_tests {
+    use super::*;
 
     #[test]
     fn changed_runs_matches_scalar_across_edge_cases_and_fuzz() {
