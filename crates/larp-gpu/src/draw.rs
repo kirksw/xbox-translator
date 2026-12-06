@@ -4741,14 +4741,17 @@ impl State {
                 crate::descriptor::host::ClaimResult::Done(spans) => {
                     list.keep_heap_spans(host.id(), frame, spans);
                 }
-                crate::descriptor::host::ClaimResult::Pending => {
-                    list.keep_heap_pass_pending(host.id(), frame, published.clone());
+                crate::descriptor::host::ClaimResult::Pending(ticket) => {
+                    list.keep_heap_pass_pending(host.id(), frame, ticket);
                 }
-                crate::descriptor::host::ClaimResult::Owner => {
-                    let mut claim = crate::descriptor::host::HeapPassClaim::new(&published, frame);
+                crate::descriptor::host::ClaimResult::Owner(ticket) => {
+                    let claim = crate::descriptor::host::HeapPassClaim::new(&published, ticket);
                     let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
                     let spans = match published.done(frame) {
-                        Some(spans) => spans,
+                        Some(spans) => {
+                            claim.complete_existing(spans.clone());
+                            spans
+                        }
                         None => {
                             let picks = kept
                                 .get_or_insert_with(Default::default)
@@ -4758,13 +4761,11 @@ impl State {
                                 picks.published = Some(published.clone());
                             }
                             let spans = heap_pass(heap, host, picks, true);
-                            published.publish(frame, spans.clone());
-                            claim.disarm();
+                            claim.complete(frame, spans.clone());
                             spans
                         }
                     };
                     drop(kept);
-                    drop(claim);
                     list.keep_heap_spans(host.id(), frame, spans);
                 }
             }

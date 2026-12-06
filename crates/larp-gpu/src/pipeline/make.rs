@@ -30,12 +30,42 @@
 //! passes and frames read ([`Pending::lasting`]).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
+
+/// Synchronized state for boosting the worker currently compiling a [`Pending`]
+/// pipeline while one or more title threads wait on it.
+///
+/// Holding a duplicated Win32 thread handle (owned until `MakerGuard::drop`)
+/// and serializing registration, waiter-count changes, `SetThreadPriority`, and
+/// generation-checked teardown under one mutex prevents TID-reuse hazards,
+/// delayed priority writes reaching a worker's next compile, and same-pipeline
+/// overlap races when `make()` re-enables queuing before returning.
+#[derive(Default)]
+struct BoostState {
+    /// Active worker's owned duplicated thread handle (`HANDLE.0 as usize`) and
+    /// monotonic generation token.
+    maker: Option<(usize, u64)>,
+    waiters: u32,
+    next_gen: u64,
+}
+
+impl Drop for BoostState {
+    fn drop(&mut self) {
+        if let Some((handle, _)) = self.maker.take() {
+            // SAFETY: owned duplicated Win32 thread handle.
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(
+                    handle as *mut std::ffi::c_void,
+                ));
+            }
+        }
+    }
+}
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -63,13 +93,8 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
-    /// Win32 thread ID of the worker currently compiling this pipeline (0 when
-    /// none), used by [`boost`] to raise its priority while a draw waits.
-    maker: AtomicU32,
-    /// Number of title threads currently waiting on this pipeline in
-    /// [`until_made`], preventing an early timeout from unboosting while
-    /// another thread is still waiting.
-    waiters: AtomicU32,
+    /// Worker priority-boost registration and active waiter count.
+    boost: Mutex<BoostState>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -93,8 +118,7 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: None,
-            maker: AtomicU32::new(0),
-            waiters: AtomicU32::new(0),
+            boost: Mutex::new(BoostState::default()),
         }
     }
 
@@ -114,8 +138,7 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: Some(base.clone()),
-            maker: AtomicU32::new(0),
-            waiters: AtomicU32::new(0),
+            boost: Mutex::new(BoostState::default()),
         }
     }
 
@@ -543,6 +566,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
     } else {
+        let _boost = BoostGuard::new(p);
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -855,46 +879,39 @@ fn boosting() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_PIPELINE_BOOST").is_none_or(|v| v != "0"))
 }
 
-/// Raises (`up = true`) or restores (`up = false`) the priority of the worker
-/// currently compiling `p`, if one is recorded in `p.maker`.
-fn boost(p: &Pending, up: bool) {
-    if !boosting() {
-        return;
-    }
-    let tid = p.maker.load(Ordering::Acquire);
-    if tid == 0 {
-        return;
-    }
-    // SAFETY: `tid` is a thread of this process; the handle is closed before
-    // returning. If the worker moved on to another pipeline meanwhile, its own
-    // `MakerGuard` resets its priority to `THREAD_PRIORITY_BELOW_NORMAL`.
+/// Applies `up` (`THREAD_PRIORITY_NORMAL` vs `THREAD_PRIORITY_BELOW_NORMAL`)
+/// to an owned duplicated thread handle while `Pending::boost` is held.
+fn set_handle_priority(handle: usize, up: bool) {
+    // SAFETY: `handle` is an owned duplicated Win32 thread handle kept alive
+    // until `MakerGuard::drop` removes it under `Pending::boost`.
     unsafe {
-        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::Foundation::HANDLE;
         use windows::Win32::System::Threading::{
-            OpenThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
-            THREAD_SET_INFORMATION,
+            SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
         };
-        if let Ok(thread) = OpenThread(THREAD_SET_INFORMATION, false, tid) {
-            let priority = if up {
-                THREAD_PRIORITY_NORMAL
-            } else {
-                THREAD_PRIORITY_BELOW_NORMAL
-            };
-            let _ = SetThreadPriority(thread, priority);
-            let _ = CloseHandle(thread);
-        }
+        let priority = if up {
+            THREAD_PRIORITY_NORMAL
+        } else {
+            THREAD_PRIORITY_BELOW_NORMAL
+        };
+        let _ = SetThreadPriority(HANDLE(handle as *mut std::ffi::c_void), priority);
     }
 }
 
-/// RAII guard for [`until_made`] that boosts the worker making `p` while at
-/// least one title thread is waiting on it, restoring base priority when the
-/// last waiter leaves.
+/// RAII guard for [`until_made`] and [`wait_for`] that boosts the worker making
+/// `p` while at least one title thread is waiting on it, restoring base
+/// priority when the last waiter leaves.
 struct BoostGuard<'a>(&'a Pending);
 
 impl<'a> BoostGuard<'a> {
     fn new(p: &'a Pending) -> Self {
-        if p.waiters.fetch_add(1, Ordering::AcqRel) == 0 {
-            boost(p, true);
+        let mut state = p.boost.lock().unwrap_or_else(|e| e.into_inner());
+        state.waiters += 1;
+        if state.waiters == 1
+            && boosting()
+            && let Some((handle, _)) = state.maker
+        {
+            set_handle_priority(handle, true);
         }
         Self(p)
     }
@@ -902,42 +919,100 @@ impl<'a> BoostGuard<'a> {
 
 impl Drop for BoostGuard<'_> {
     fn drop(&mut self) {
-        if self.0.waiters.fetch_sub(1, Ordering::AcqRel) == 1 {
-            boost(self.0, false);
+        let mut state = self.0.boost.lock().unwrap_or_else(|e| e.into_inner());
+        state.waiters = state.waiters.saturating_sub(1);
+        if state.waiters == 0
+            && boosting()
+            && let Some((handle, _)) = state.maker
+        {
+            set_handle_priority(handle, false);
         }
     }
 }
 
-/// RAII guard for a pipeline worker recording its thread ID on `p.maker` for
-/// the duration of `p.make()`, self-boosting if a waiter is already present,
-/// and restoring `THREAD_PRIORITY_BELOW_NORMAL` on drop.
-struct MakerGuard<'a>(&'a Pending);
+/// RAII guard for a pipeline worker registering an owned duplicated thread
+/// handle on `p.boost` for the duration of `p.make()`, self-boosting if a
+/// waiter is already present, and restoring `THREAD_PRIORITY_BELOW_NORMAL` +
+/// closing the handle on drop (generation-checked against same-pipeline
+/// overlap).
+struct MakerGuard<'a> {
+    p: &'a Pending,
+    generation: Option<u64>,
+}
 
 impl<'a> MakerGuard<'a> {
     fn new(p: &'a Pending) -> Self {
-        // SAFETY: plain calls on the current worker thread.
-        unsafe {
-            use windows::Win32::System::Threading::{
-                GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_NORMAL,
-            };
-            p.maker.store(GetCurrentThreadId(), Ordering::Release);
-            if boosting() && p.waiters.load(Ordering::Acquire) > 0 {
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+        use windows::Win32::Foundation::{
+            DUPLICATE_HANDLE_OPTIONS, DuplicateHandle, HANDLE,
+        };
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, GetCurrentThread, THREAD_SET_INFORMATION,
+        };
+        let mut dup = HANDLE::default();
+        // SAFETY: duplicates the current worker's own thread pseudo-handle
+        // with `THREAD_SET_INFORMATION` (required under Wine as well as
+        // Windows); closed in `MakerGuard::drop` or `BoostState::drop`.
+        let duplicated = unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                GetCurrentThread(),
+                GetCurrentProcess(),
+                &mut dup,
+                THREAD_SET_INFORMATION.0,
+                false,
+                DUPLICATE_HANDLE_OPTIONS(0),
+            )
+            .is_ok()
+                && !dup.is_invalid()
+        };
+        if !duplicated {
+            return Self { p, generation: None };
+        }
+        let mut state = p.boost.lock().unwrap_or_else(|e| e.into_inner());
+        state.next_gen = state.next_gen.wrapping_add(1);
+        let generation = state.next_gen;
+        let old = state.maker.replace((dup.0 as usize, generation));
+        if boosting() && state.waiters > 0 {
+            set_handle_priority(dup.0 as usize, true);
+        }
+        drop(state);
+        if let Some((old_handle, _)) = old {
+            // SAFETY: previous registration's owned duplicated handle.
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(HANDLE(
+                    old_handle as *mut std::ffi::c_void,
+                ));
             }
         }
-        Self(p)
+        Self { p, generation: Some(generation) }
     }
 }
 
 impl Drop for MakerGuard<'_> {
     fn drop(&mut self) {
-        self.0.maker.store(0, Ordering::Release);
-        // SAFETY: plain call on our own worker thread.
+        let closed = {
+            let mut state = self.p.boost.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(my_gen) = self.generation
+                && state.maker.is_some_and(|(_, g)| g == my_gen)
+            {
+                state.maker.take().map(|(h, _)| h)
+            } else {
+                None
+            }
+        };
+        // Always restore this worker's own base priority after unregistering
+        // under `p.boost`, so no waiter can re-boost this thread for `self.p`
+        // after this point.
+        // SAFETY: plain call on our own worker thread; `closed` is our owned handle.
         unsafe {
+            use windows::Win32::Foundation::{CloseHandle, HANDLE};
             use windows::Win32::System::Threading::{
                 GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
             };
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            if let Some(handle) = closed {
+                let _ = CloseHandle(HANDLE(handle as *mut std::ffi::c_void));
+            }
         }
     }
 }

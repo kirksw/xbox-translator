@@ -3654,10 +3654,11 @@ struct Deferred {
     /// `Host::submit` materializes refreshes and open-object uses once per
     /// unique `(heap_id, frame, snapshot)` across submissions.
     heap_spans: Vec<(u64, u64, crate::descriptor::host::HeapSpans)>,
-    /// Deferred `HeapPass` handles from recording threads that observed another
-    /// thread running the heap pass (`ClaimResult::Pending`) and continued
-    /// recording without blocking; resolved in `materialize_heap_spans`.
-    pending_heap_spans: Vec<(u64, u64, std::sync::Arc<crate::descriptor::host::HeapPass>)>,
+    /// Deferred `HeapPassTicket` handles from recording threads that observed
+    /// another thread running the heap pass (`ClaimResult::Pending`) and
+    /// continued recording without blocking; resolved in
+    /// `resolve_pending_heap_spans` before `self.submitted` is locked.
+    pending_heap_spans: Vec<(u64, u64, std::sync::Arc<crate::descriptor::host::HeapPassTicket>)>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -5050,6 +5051,34 @@ pub(crate) fn forget_heap_spans(id: u64) {
     }
 }
 
+/// Resolves any deferred `HeapPassTicket` handles from recording threads that
+/// skipped blocking on `HEAP_PICKS` while another thread ran `heap_pass`.
+/// Called before `Host::submitted` is locked so waiting on an in-flight heap
+/// pass never stalls unrelated submissions.
+fn resolve_pending_heap_spans(runs: &[&HostList]) {
+    let mut pending: Vec<(usize, u64, u64, std::sync::Arc<crate::descriptor::host::HeapPassTicket>)> = Vec::new();
+    for (idx, list) in runs.iter().enumerate() {
+        let mut d = list.deferred();
+        if !d.pending_heap_spans.is_empty() {
+            for (heap_id, frame, ticket) in d.pending_heap_spans.drain(..) {
+                pending.push((idx, heap_id, frame, ticket));
+            }
+        }
+    }
+    if pending.is_empty() {
+        return;
+    }
+    let _zone = larp_tracy::zone!("heap_pass: wait at submit");
+    for (idx, heap_id, frame, ticket) in pending {
+        match ticket.wait() {
+            Some(spans) => runs[idx].keep_heap_spans(heap_id, frame, spans),
+            None => fail(format_args!(
+                "heap pass for heap {heap_id} frame {frame} aborted before publishing spans"
+            )),
+        }
+    }
+}
+
 /// Materializes deferred heap-span refreshes and open uploaded-object uses
 /// onto the first submitting list that carries each unique `(heap_id, frame,
 /// snapshot)` in actual GPU submission order (`Host::submit`).
@@ -5059,26 +5088,6 @@ pub(crate) fn forget_heap_spans(id: u64) {
 /// referenced shadows alive without paying 6,400 per-list `copies_held`
 /// inserts/drops or duplicate `shadow::object_written` uploads.
 fn materialize_heap_spans(runs: &[&HostList]) {
-    // Resolve any deferred `HeapPass` handles from recording threads that
-    // skipped blocking on `HEAP_PICKS` while another thread ran `heap_pass`.
-    // Drain outside `list.deferred()` before waiting on any condvar.
-    let mut pending: Vec<(usize, u64, u64, std::sync::Arc<crate::descriptor::host::HeapPass>)> = Vec::new();
-    for (idx, list) in runs.iter().enumerate() {
-        let mut d = list.deferred();
-        if !d.pending_heap_spans.is_empty() {
-            for (heap_id, frame, pass) in d.pending_heap_spans.drain(..) {
-                pending.push((idx, heap_id, frame, pass));
-            }
-        }
-    }
-    if !pending.is_empty() {
-        let _zone = larp_tracy::zone!("heap_pass: wait at submit");
-        for (idx, heap_id, frame, pass) in pending {
-            if let Some(spans) = pass.wait(frame) {
-                runs[idx].keep_heap_spans(heap_id, frame, spans);
-            }
-        }
-    }
     let mut attached: Vec<(usize, u64, u64, crate::descriptor::host::HeapSpans)> = Vec::new();
     for (idx, list) in runs.iter().enumerate() {
         let d = list.deferred();
@@ -9735,6 +9744,9 @@ impl Host {
         crate::copystat::submission_begins();
         // Diagnostics: the phases of the submission (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
+        // Resolve any deferred heap-pass tickets before taking `self.submitted`
+        // so waiting on an in-flight heap pass never stalls other submissions.
+        resolve_pending_heap_spans(runs);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
