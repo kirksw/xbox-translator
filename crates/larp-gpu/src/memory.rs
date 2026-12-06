@@ -625,6 +625,11 @@ pub(crate) fn ready(
             m.take_faults();
         }
         for &address in addresses {
+            // Explicitly named GPU addresses bypass the cross-frame negative
+            // cache so newly committed pages are mapped immediately instead of
+            // taking a first-access GPU fault.
+            m.refused.remove(&(address / PAGE));
+            m.refused.remove(&(((address & !(CELL - 1)) + CELL) / PAGE));
             m.name(address);
         }
         // A title address in two constants (low dword, then bits 32 to 39), or

@@ -693,6 +693,11 @@ struct Lanes {
 /// unindexed as it finishes or is dropped), and `destinations` is never held
 /// across a wait. `commands` is never nested in either.
 struct Unsubmitted {
+    /// Serializes drain-and-submit per queue (`submit` and automatic full-queue
+    /// drain in `wait_for_room`) so a later batch cannot overtake an earlier
+    /// batch between `take_commands` and `scheduler.lock()`. Lock order:
+    /// `submit_lock` -> (`commands` OR `scheduler.lanes`).
+    submit_lock: Mutex<()>,
     /// Enqueued and not yet submitted, in enqueue order.
     commands: Mutex<Vec<Command>>,
     /// `commands.len()`, for the capacity checks made without its lock.
@@ -717,6 +722,7 @@ unsafe impl Sync for Unsubmitted {}
 impl Unsubmitted {
     fn new(capacity: usize) -> Unsubmitted {
         Unsubmitted {
+            submit_lock: Mutex::new(()),
             commands: Mutex::new(Vec::new()),
             queued: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
@@ -1103,7 +1109,13 @@ impl Lanes {
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind (looked at before the lane is borrowed).
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return 0; // gone (`close` removed it): nothing of the batch runs
+            // Gone (`close_lane` already removed it): unindex ranges that were
+            // indexed at enqueue so canceled reads never stay marked in flight.
+            let mut ranges = ranges(&self.destinations);
+            for command in &commands {
+                ranges.remove(command_destination(command));
+            }
+            return 0;
         };
         if !self
             .lanes
@@ -1500,8 +1512,9 @@ fn wait_for_room(
             }
         };
         if drain {
-            // Drained before the scheduler's lock is taken next, never while
-            // it is held (the lock order on [`Unsubmitted`]).
+            // Serialize drain + scheduler publication per queue so a later
+            // status cannot overtake an earlier read on this queue.
+            let _submitting = shared.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
             let commands = take_commands(shared);
             if !commands.is_empty() {
                 tracing::warn!(
@@ -1513,6 +1526,7 @@ fn wait_for_room(
                     let mut lanes = scheduler.lock();
                     lanes.submit(id, commands, true)
                 };
+                drop(_submitting);
                 wake_workers(scheduler, reads);
             }
             continue;
@@ -1531,8 +1545,9 @@ extern "system" fn submit(this: QueueRef) {
     // SAFETY: as above.
     let queue = &unsafe { &*this }.state;
     let id = queue.id;
-    // Drained before the scheduler's lock is taken, never while it is held
-    // (the lock order on `Unsubmitted`).
+    // Serialize drain + scheduler publication per queue so a later status
+    // cannot overtake an earlier read on this queue.
+    let _submitting = queue.commands.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
     let commands = take_commands(&queue.commands);
     let Some(scheduler) = scheduler() else {
         return;
@@ -1542,6 +1557,7 @@ extern "system" fn submit(this: QueueRef) {
         let mut lanes = scheduler.lock();
         lanes.submit(id, commands, false)
     };
+    drop(_submitting);
     wake_workers(scheduler, reads);
 }
 

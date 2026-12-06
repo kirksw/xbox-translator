@@ -218,9 +218,10 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
-/// Whether host hardware ray tracing has been initialized and is active.
-pub(crate) fn active() -> bool {
-    made().is_some()
+/// Whether host hardware ray tracing capability has been probed (`Some(active)`)
+/// or not yet probed (`None`).
+pub(crate) fn active_known() -> Option<bool> {
+    READY.get().map(Option::is_some)
 }
 
 fn make_ready() -> Option<Ready> {
@@ -2573,12 +2574,15 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             return;
         };
         let (resource, gpu) = (block, dest);
-        // Bottom-level copies (including compaction) share the source's immutable positions
-        // range copy-on-write (`Range::owners` prevents in-place overwrites while shared),
-        // avoiding duplicate pool allocations, sparse chunk mapping and GPU `COPY` passes.
-        // Top-level copies keep their own instance-array copy because top-level rebuilds
-        // overwrite their array in place via `ARRAYS`.
-        let (range, copy_gpu) = if !top {
+        // Bottom-level compaction shares the source's immutable positions range
+        // copy-on-write (`Range::owners` prevents in-place overwrites while shared),
+        // avoiding duplicate pool allocations, sparse chunk mapping and GPU `COPY`
+        // passes. Non-compact bottom-level clones keep their own copy so a later
+        // same-size update of the source BLAS still updates in place and keeps
+        // existing TLAS per-instance pool offsets valid. Top-level copies also keep
+        // their own instance-array copy because top-level rebuilds overwrite their
+        // array in place via `ARRAYS`.
+        let (range, copy_gpu) = if !top && compact.is_some() {
             (from_range.clone(), false)
         } else {
             let fits =
@@ -2606,8 +2610,21 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
         // SAFETY: an open list; both structures live while the list holds them.
+        // Order any preceding reads/writes on `from_resource`, a distinct destination
+        // AS `resource`, and the positions pool (when overwriting a reused destination
+        // range via `copies.copy`) before the copy/dispatch.
         unsafe {
-            l4.ResourceBarrier(&[uav_barrier_for(&from_resource)]);
+            let mut pre = [uav_barrier_for(&from_resource), uav_barrier_for(&from_resource), uav_barrier_for(&from_resource)];
+            let mut count = 1;
+            if resource.as_raw() != from_resource.as_raw() {
+                pre[count] = uav_barrier_for(&resource);
+                count += 1;
+            }
+            if copy_gpu && from_range.is_some() && range.is_some() {
+                pre[count] = uav_barrier_for(&ready.copies._pool);
+                count += 1;
+            }
+            l4.ResourceBarrier(&pre[..count]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
         if copy_gpu

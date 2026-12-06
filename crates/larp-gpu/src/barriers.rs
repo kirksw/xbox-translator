@@ -1179,7 +1179,14 @@ impl Wait {
     /// D3D12 refuses another (the list does not close; vkd3d-proton takes
     /// it), so such a wait names what follows by its sync.
     fn global(self) -> Global {
-        self.global_for(scoped_copy_barriers(), crate::rt::active())
+        // Until RT capability is probed (`active_known() == None`), keep full
+        // `SYNC_ALL` waits so a copy recorded before RT init cannot miss a
+        // later BLAS-build consumer.
+        let (scoped, rt) = match crate::rt::active_known() {
+            Some(rt) => (scoped_copy_barriers(), rt),
+            None => (false, false),
+        };
+        self.global_for(scoped, rt)
     }
 
     #[cfg(feature = "diagnostics")]

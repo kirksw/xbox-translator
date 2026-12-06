@@ -1246,13 +1246,25 @@ impl HostHeap {
                         self.release(first, count);
                     }
                 }
-                if BLOCKS_HELD.load(Relaxed) + BLOCK_LEFT.load(Relaxed) >= BLOCK_SLOTS_MOST {
+                // Atomically reserve `SLOT_BLOCK` against `BLOCK_SLOTS_MOST`
+                // before taking slots from the heap so concurrent threads
+                // cannot overshoot the nominal cap.
+                let slot_block = u64::from(SLOT_BLOCK);
+                let reserved = BLOCKS_HELD
+                    .fetch_update(Relaxed, Relaxed, |held| {
+                        let left = BLOCK_LEFT.load(Relaxed);
+                        (held + left + slot_block <= BLOCK_SLOTS_MOST).then_some(held + slot_block)
+                    })
+                    .is_ok();
+                if !reserved {
                     return None;
                 }
-                let first = self.dynamic_locked(SLOT_BLOCK, true)?;
-                BLOCKS_HELD.fetch_add(u64::from(SLOT_BLOCK), Relaxed);
+                let Some(first) = self.dynamic_locked(SLOT_BLOCK, true) else {
+                    BLOCKS_HELD.fetch_sub(slot_block, Relaxed);
+                    return None;
+                };
                 if let Some(left) = blocks.borrow_mut().add(self.id, first, n) {
-                    BLOCKS_HELD.fetch_sub(u64::from(SLOT_BLOCK), Relaxed);
+                    BLOCKS_HELD.fetch_sub(slot_block, Relaxed);
                     BLOCK_LEFT.fetch_add(u64::from(left), Relaxed);
                 }
                 Some(first)

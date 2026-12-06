@@ -424,8 +424,14 @@ impl Context {
             })
         };
         if !fits(&history.depth, f.depth) || !fits(&history.vectors, f.vectors) {
-            history.depth = Some(make_resource(&like(f.depth), HISTORY_REST, "the depth before")?);
-            history.vectors = Some(make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?);
+            let new_depth = make_resource(&like(f.depth), HISTORY_REST, "the depth before")?;
+            let new_vectors = make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?;
+            if let Some(old) = history.depth.replace(new_depth) {
+                crate::host::retire(old);
+            }
+            if let Some(old) = history.vectors.replace(new_vectors) {
+                crate::host::retire(old);
+            }
             history.valid = false;
         }
         let (Some(depth_a), Some(vectors_a)) = (history.depth.clone(), history.vectors.clone()) else {

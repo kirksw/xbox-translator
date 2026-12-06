@@ -2807,7 +2807,8 @@ fn dred_markers_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("LARP_D3D12_DRED")
-            .is_ok_and(|v| v.eq_ignore_ascii_case("markers"))
+            .ok()
+            .is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no" | "nomarkers"))
     })
 }
 

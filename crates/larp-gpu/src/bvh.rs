@@ -17,7 +17,7 @@
 
 #[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Set once the four are in place (see [`hooked`]).
 static HOOKED: AtomicBool = AtomicBool::new(false);
@@ -201,28 +201,27 @@ pub fn arena_at(global: usize, failures: Option<usize>) {
 /// Cached vtable entries (`+0x48` size, `+0xC0` owns) for the current
 /// `g_mem_bvh_arena_q` object: avoids 2 extra `ReadProcessMemory` syscalls per
 /// arena query when the arena pointer has not changed.
-static CACHED_ARENA: AtomicU64 = AtomicU64::new(0);
-static CACHED_SIZE_FN: AtomicU64 = AtomicU64::new(0);
-static CACHED_OWNS_FN: AtomicU64 = AtomicU64::new(0);
+/// Coherent `(arena, vtable, size_fn, owns_fn)` cache so a concurrent arena
+/// replacement or vtable reuse at the same address can never pair arena A with
+/// arena B's vtable functions.
+static CACHED_ARENA_ENTRY: std::sync::Mutex<Option<(u64, u64, u64, u64)>> = std::sync::Mutex::new(None);
 
 /// The title's arena object and its cached `(size_fn +0x48, owns_fn +0xC0)`
 /// vtable entries; `None` without one.
 fn arena_entries() -> Option<(u64, u64, u64)> {
     let global = ARENA.load(Ordering::Acquire) as u64;
     let arena = read::<u64>(global).filter(|&a| a != 0)?;
-    if CACHED_ARENA.load(Ordering::Acquire) == arena {
-        let size_fn = CACHED_SIZE_FN.load(Ordering::Relaxed);
-        let owns_fn = CACHED_OWNS_FN.load(Ordering::Relaxed);
-        if size_fn != 0 && owns_fn != 0 {
-            return Some((arena, size_fn, owns_fn));
-        }
+    let vtable = read::<u64>(arena).filter(|&v| v != 0)?;
+    let mut cache = CACHED_ARENA_ENTRY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((c_arena, c_vtable, size_fn, owns_fn)) = *cache
+        && c_arena == arena
+        && c_vtable == vtable
+    {
+        return Some((arena, size_fn, owns_fn));
     }
-    let vtable = read::<u64>(arena)?;
     let size_fn = read::<u64>(vtable + 0x48).filter(|&f| f != 0)?;
     let owns_fn = read::<u64>(vtable + 0xC0).filter(|&f| f != 0)?;
-    CACHED_SIZE_FN.store(size_fn, Ordering::Relaxed);
-    CACHED_OWNS_FN.store(owns_fn, Ordering::Relaxed);
-    CACHED_ARENA.store(arena, Ordering::Release);
+    *cache = Some((arena, vtable, size_fn, owns_fn));
     Some((arena, size_fn, owns_fn))
 }
 

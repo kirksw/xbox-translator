@@ -1385,12 +1385,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             // With no exposure texture the feature finds the exposure.
             let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
             let wanted_flags = ngx_create_flags(ctx.flags, auto_exposure);
+            let wanted_quality = perf_quality(wanted_render[0] as f32 / upscale[0].max(1) as f32);
             let fits = |f: &Feature| {
                 f.output == upscale
                     && render[0] <= f.render[0]
                     && render[1] <= f.render[1]
                     && f.ngx_flags == wanted_flags
                     && f.preset == ngx.preset
+                    && perf_quality(f.render[0] as f32 / f.output[0].max(1) as f32) == wanted_quality
             };
             let asked = (wanted_render, upscale, auto_exposure);
             if slot.as_ref().is_some_and(|f| fits(f)) {
@@ -1443,7 +1445,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
-        let reset = reset || feature.reset_next.swap(false, Relaxed);
+        let cached_reset = feature.reset_next.swap(false, Relaxed);
+        let reset = reset || cached_reset;
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         let result = {
             let _held = lock();

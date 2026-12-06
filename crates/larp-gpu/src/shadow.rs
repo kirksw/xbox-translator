@@ -4849,7 +4849,7 @@ mod avx2_tests {
                     // Sparse 1..64 byte runs.
                     for _ in 0..12 {
                         let off = (next() as usize) % len;
-                        let run = 1 + ((next() as usize) % 64).min(len - off);
+                        let run = (1 + ((next() as usize) % 64)).min(len - off);
                         for j in off..off + run {
                             b[j] ^= 1;
                         }
