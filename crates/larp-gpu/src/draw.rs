@@ -544,9 +544,6 @@ pub(crate) struct State {
     /// The live switches one operation runs under, sampled once at its
     /// start ([`State::sample_modes`]) so its helpers agree.
     mode: Mode,
-    /// The live toggles' generation the state's kept mode-dependent work
-    /// was made under (`experiments::toggle_gen`).
-    toggles: u64,
     /// While an operation that binds (an indirect execution) runs: its
     /// sample of the switches stands for the bind inside it.
     mode_pinned: bool,
@@ -2890,7 +2887,6 @@ impl State {
             last_bind_pso,
             cached_uavs,
             mode: _,
-            toggles: _,
             mode_pinned,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
@@ -2998,16 +2994,6 @@ impl State {
             fast_views: crate::perf_flags::opt_fast_views(),
             fast_draw: crate::perf_flags::opt_fast_draw(),
         };
-        // (The switches before the generation: a switch seen changed has
-        // its generation seen too, `experiments::write_flag`.)
-        std::sync::atomic::fence(Ordering::Acquire);
-        let toggles = crate::perf_flags::toggle_gen();
-        if toggles != self.toggles {
-            self.toggles = toggles;
-            self.last_indirect_refresh = [None; 2];
-            self.has_bufobj_root = [false; 2];
-            self.invalidate_roots();
-        }
         self.mode = mode;
         mode
     }

@@ -6,11 +6,34 @@
 
 use std::sync::OnceLock;
 
+/// Canonical boolean environment-variable parser shared by all `perf_flags`
+/// switches. Recognises `1/on/true/yes` and `0/off/false/no` (trimmed,
+/// ASCII case-insensitive), falling back to `default` when unset or unrecognised.
+#[inline]
+pub(crate) fn parse_bool(value: Option<&str>, default: bool) -> bool {
+    let Some(v) = value else { return default };
+    let v = v.trim();
+    if v == "1"
+        || v.eq_ignore_ascii_case("on")
+        || v.eq_ignore_ascii_case("true")
+        || v.eq_ignore_ascii_case("yes")
+    {
+        true
+    } else if v == "0"
+        || v.eq_ignore_ascii_case("off")
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("no")
+    {
+        false
+    } else {
+        default
+    }
+}
+
 #[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     *cell.get_or_init(|| {
-        let on = std::env::var_os(var)
-            .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"));
+        let on = parse_bool(std::env::var(var).ok().as_deref(), true);
         tracing::info!(on, "perf: {label} ({var})");
         on
     })
@@ -19,23 +42,17 @@ pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
 #[inline]
 pub(crate) fn env_bool_opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     *cell.get_or_init(|| {
-        let on = std::env::var_os(var).is_some_and(|v| {
-            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-        });
+        let on = parse_bool(std::env::var(var).ok().as_deref(), false);
         tracing::info!(on, "perf: {label} ({var}, opt-in)");
         on
     })
 }
 
-/// An optimization not yet measured on this tree: OFF unless `<FLAG>` is `1`
-/// or `on`.
+/// An optimization not yet measured on this tree: OFF unless enabled via
+/// `parse_bool` (`1`/`on`/`true`/`yes`).
 #[inline]
 pub(crate) fn env_opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
-    *cell.get_or_init(|| {
-        let on = std::env::var_os(var).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"));
-        tracing::info!(on, "perf: {label} ({var}, opt-in)");
-        on
-    })
+    env_bool_opt_in(cell, var, label)
 }
 
 #[inline]
@@ -78,11 +95,33 @@ pub(crate) fn opt_release_held() -> bool {
     )
 }
 
-/// Generation counter for live-toggled flags (constant `0` for env-var flags).
-#[inline]
-pub(crate) fn toggle_gen() -> u64 {
-    0
+/// Static registry of GPU performance flags, their defaults, and cross-flag notes.
+#[allow(dead_code)]
+pub(crate) struct FlagSpec {
+    pub(crate) name: &'static str,
+    pub(crate) default: bool,
+    pub(crate) notes: &'static str,
 }
+
+#[allow(dead_code)]
+pub(crate) const REGISTRY: &[FlagSpec] = &[
+    FlagSpec { name: "LARP_FAST_HEAP_TABLES", default: true, notes: "fast heap table cache" },
+    FlagSpec { name: "LARP_OPT_COPY_BATCH", default: true, notes: "copy-upload batching & coalescing" },
+    FlagSpec { name: "LARP_OPT_VIEW_MIRROR", default: true, notes: "descriptor view mirror fast path" },
+    FlagSpec { name: "LARP_OPT_LIST_REUSE", default: true, notes: "command-list reset/recycle fast path" },
+    FlagSpec { name: "LARP_OPT_SLOT_BLOCKS", default: false, notes: "opt-in per-thread 256-slot descriptor blocks" },
+    FlagSpec { name: "LARP_OPT_RELEASE_HELD", default: true, notes: "non-blocking release_held + bounded COM reaper" },
+    FlagSpec { name: "LARP_OPT_ASYNC_WORLD_PSOS", default: false, notes: "opt-in async non-lasting graphics PSOs in steady world" },
+    FlagSpec { name: "LARP_OPT_ASYNC_COPY", default: true, notes: "async larp-copy worker + upload coalescing (also affects heapfeed staging independently of LARP_OPT_COPY_BATCH)" },
+    FlagSpec { name: "LARP_OPT_FAST_BIND", default: true, notes: "heap_buffers cache + stand/stage_lists + dirty-root fast bind" },
+    FlagSpec { name: "LARP_OPT_ASYNC_RESET", default: true, notes: "non-settling coalescing peek + async allocator reset + COM reaper" },
+    FlagSpec { name: "LARP_OPT_TEX_POOL", default: true, notes: "normal-priority reaper + texevents 32 MiB arena pool" },
+    FlagSpec { name: "LARP_OPT_FAST_STAND", default: true, notes: "4B TableScratch bump + memcmp stand + single-read decode" },
+    FlagSpec { name: "LARP_OPT_FAST_VIEWS", default: true, notes: "lock-free note_buffer bitmap + mirror_written + fast ExecuteIndirect/copy" },
+    FlagSpec { name: "LARP_OPT_FAST_DRAW", default: true, notes: "P13 stand fast-path, single decode, per-bind hoist, PSO-switch root caching" },
+    FlagSpec { name: "LARP_SCOPED_COPY_BARRIER", default: false, notes: "opt-in scoped buffer-copy barriers (barriers.rs)" },
+    FlagSpec { name: "LARP_HEAP_COALESCE", default: true, notes: "small fed-heap write coalescing (heapfeed.rs)" },
+];
 
 /// Opt-in (`LARP_OPT_ASYNC_WORLD_PSOS=1`, default OFF): skips blocking
 /// `wait_for()` for newly-seen non-lasting graphics PSOs during steady 3D
@@ -168,4 +207,32 @@ pub(crate) fn opt_fast_draw() -> bool {
         "LARP_OPT_FAST_DRAW",
         "P13 stand fast-path, single decode, per-bind hoist, and PSO-switch root caching",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_bool_handles_standard_tokens_and_defaults() {
+        for truthy in ["1", "on", "ON", "true", "True", "yes", " YES "] {
+            assert!(parse_bool(Some(truthy), false), "{truthy}");
+        }
+        for falsy in ["0", "off", "OFF", "false", "False", "no", " no "] {
+            assert!(!parse_bool(Some(falsy), true), "{falsy}");
+        }
+        assert!(parse_bool(None, true));
+        assert!(!parse_bool(None, false));
+        assert!(parse_bool(Some("bogus"), true));
+        assert!(!parse_bool(Some("bogus"), false));
+    }
+
+    #[test]
+    fn registry_has_unique_flag_names() {
+        let mut names = std::collections::HashSet::new();
+        for spec in REGISTRY {
+            assert!(spec.name.starts_with("LARP_"), "unexpected prefix: {}", spec.name);
+            assert!(names.insert(spec.name), "duplicate flag in REGISTRY: {}", spec.name);
+        }
+    }
 }
