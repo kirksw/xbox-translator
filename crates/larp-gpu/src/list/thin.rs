@@ -1,0 +1,1439 @@
+//! Opt-in thin command lists (`LARP_THIN=1`): title recording threads write
+//! compact command packets into per-list word streams while a pool of worker
+//! threads (`larp-thin-0..N`) translates those streams through the existing
+//! `list.rs` methods onto recycled backing `List` objects.
+//!
+//! Because translation starts mid-recording (every [`CHUNK`] words) and runs
+//! concurrently across `larp-thin-*` workers, the title's recording threads
+//! spend ~10-20 ns per call instead of ~3.5-4.2 us, moving D3D12 command
+//! translation off the title's critical path.
+
+use super::*;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+use crate::descriptor::RtvRecord;
+use crate::draw::{IndexView, VertexView};
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+
+/// Words after which a stream is handed off to the thin-translator workers.
+const CHUNK: usize = 1024;
+/// Words needed to store one snapshotted [`RtvRecord`].
+const RECORD_WORDS: usize = size_of::<RtvRecord>().div_ceil(8);
+
+/// Whether thin command lists were requested via `LARP_THIN=1`.
+pub(crate) fn wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::perf_flags::parse_bool(std::env::var("LARP_THIN").ok().as_deref(), false)
+    })
+}
+
+/// Whether thin command lists are active (`LARP_THIN=1` with a host GPU).
+pub(crate) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        wanted()
+            && crate::host::host().is_some()
+            && {
+                start();
+                true
+            }
+    })
+}
+
+/// Whether consecutive identical state-set calls are coalesced in `Front::put`
+/// (`LARP_THIN_COALESCE=0` disables).
+fn coalesce() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::perf_flags::parse_bool(std::env::var("LARP_THIN_COALESCE").ok().as_deref(), true)
+    })
+}
+
+/// Per-title-list front end: holds the active [`Recording`] and the current
+/// word buffer not yet handed over to the workers.
+#[derive(Default)]
+pub(super) struct Front {
+    recording: Option<Arc<Recording>>,
+    words: Vec<u64>,
+    closed: bool,
+    submitted: bool,
+    /// Offset in `words` where the most recent [`Self::put`] packet begins
+    /// (for consecutive duplicate coalescing).
+    last: Option<usize>,
+}
+
+impl Drop for Front {
+    fn drop(&mut self) {
+        self.leave();
+    }
+}
+
+impl Front {
+    /// Abandons the current recording if it was never submitted.
+    pub(super) fn leave(&mut self) {
+        if let Some(recording) = self.recording.take()
+            && !self.submitted
+        {
+            recording.abandoned.store(true, Release);
+        }
+        free_untranslated_uploads(&self.words);
+        self.words.clear();
+        self.last = None;
+    }
+
+    /// Starts a new recording with initial `pipeline`.
+    pub(super) fn begin(&mut self, kind: u32, pipeline: This) {
+        self.leave();
+        self.recording = Some(Arc::new(Recording::new(kind)));
+        self.closed = false;
+        self.submitted = false;
+        self.put(OP_RESET, &[pipeline as u64]);
+    }
+
+    #[inline]
+    fn put(&mut self, op: u64, args: &[u64]) {
+        if self.closed || self.recording.is_none() {
+            return;
+        }
+        if coalesce() && repeats(&self.words, self.last, op, args) {
+            return;
+        }
+        self.last = Some(self.words.len());
+        self.words.push(op | ((args.len() as u64) << 16));
+        self.words.extend_from_slice(args);
+        if self.words.len() >= CHUNK {
+            self.hand_over();
+        }
+    }
+
+    fn put_with(&mut self, op: u64, args: &[u64], blobs: &[&[u8]]) {
+        if self.closed || self.recording.is_none() {
+            return;
+        }
+        let at = self.words.len();
+        self.last = None;
+        self.words.push(0);
+        self.words.extend_from_slice(args);
+        for blob in blobs {
+            let from = self.words.len();
+            self.words.resize(from + blob.len().div_ceil(8), 0);
+            if !blob.is_empty() {
+                // SAFETY: `words` just grew by `blob.len().div_ceil(8)` u64s.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        blob.as_ptr(),
+                        self.words.as_mut_ptr().add(from).cast(),
+                        blob.len(),
+                    );
+                }
+            }
+        }
+        let len = (self.words.len() - at - 1) as u64;
+        self.words[at] = op | (len << 16);
+        if self.words.len() >= CHUNK {
+            self.hand_over();
+        }
+    }
+
+    fn hand_over(&mut self) {
+        let Some(recording) = &self.recording else { return };
+        if self.words.is_empty() {
+            return;
+        }
+        let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
+        let words = std::mem::replace(&mut self.words, fresh);
+        self.last = None;
+        let schedule = {
+            let mut inner = held(&recording.inner);
+            inner.chunks.push_back(words);
+            inner.handed += 1;
+            !std::mem::replace(&mut inner.scheduled, true)
+        };
+        if schedule {
+            held(&READY).push_back(recording.clone());
+            WORK.notify_one();
+        }
+    }
+
+    fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.put(OP_CLOSE, &[]);
+        self.closed = true;
+        self.hand_over();
+    }
+
+    /// Flushes all pending words and waits until the worker pool has caught up,
+    /// returning the backing `List` pointer (for synchronous hooks like `rt.rs`).
+    fn flush_and_back(&mut self) -> This {
+        self.hand_over();
+        let Some(recording) = self.recording.clone() else {
+            return std::ptr::null();
+        };
+        recording.caught_up();
+        recording.back()
+    }
+}
+
+/// Pooled word buffers reused across chunks.
+static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
+/// Queue of recordings that have untranslated chunks ready.
+static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+static WORK: Condvar = Condvar::new();
+/// Recycled backing `List` objects (closed, non-thin).
+static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// Recordings translated (for diagnostics / stats).
+static TRANSLATED: AtomicU64 = AtomicU64::new(0);
+
+fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One recording of a thin title list, translated asynchronously onto a
+/// recycled backing `List`.
+pub(crate) struct Recording {
+    kind: u32,
+    inner: Mutex<Inner>,
+    done: AtomicBool,
+    moved: Condvar,
+    abandoned: AtomicBool,
+}
+
+#[derive(Default)]
+struct Inner {
+    chunks: VecDeque<Vec<u64>>,
+    kept: Vec<Vec<u64>>,
+    scheduled: bool,
+    back: usize,
+    closed: bool,
+    handed: u64,
+    translated: u64,
+    waiters: u32,
+}
+
+impl Recording {
+    fn new(kind: u32) -> Self {
+        Self {
+            kind,
+            inner: Mutex::default(),
+            done: AtomicBool::new(false),
+            moved: Condvar::new(),
+            abandoned: AtomicBool::new(false),
+        }
+    }
+
+    /// Blocks until `OP_CLOSE` has been translated on the backing list.
+    pub(crate) fn wait(&self) {
+        if self.done.load(Acquire) {
+            return;
+        }
+        let mut inner = held(&self.inner);
+        while !self.done.load(Acquire) {
+            inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Blocks until all chunks handed over so far have been translated.
+    fn caught_up(&self) {
+        let mut inner = held(&self.inner);
+        let target = inner.handed;
+        if inner.translated >= target {
+            return;
+        }
+        inner.waiters += 1;
+        while inner.translated < target {
+            inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+        inner.waiters -= 1;
+    }
+
+    /// The backing `List` pointer (null if never begun).
+    pub(crate) fn back(&self) -> This {
+        held(&self.inner).back as This
+    }
+
+    fn run(&self) {
+        loop {
+            let (chunk, back) = {
+                let mut inner = held(&self.inner);
+                let Some(chunk) = inner.chunks.pop_front() else {
+                    inner.scheduled = false;
+                    return;
+                };
+                if inner.back == 0 {
+                    inner.back = back_list(self.kind) as usize;
+                }
+                (chunk, inner.back as This)
+            };
+            #[cfg(not(test))]
+            let closed = translate(back, &chunk, || self.abandoned.load(Acquire));
+            #[cfg(test)]
+            let closed = tests::translate(back, &chunk, || self.abandoned.load(Acquire));
+            let mut inner = held(&self.inner);
+            inner.kept.push(chunk);
+            inner.translated += 1;
+            if inner.waiters > 0 {
+                self.moved.notify_all();
+            }
+            if closed {
+                inner.closed = true;
+                let kept = std::mem::take(&mut inner.kept);
+                self.done.store(true, Release);
+                self.moved.notify_all();
+                drop(inner);
+                give_back(kept);
+                TRANSLATED.fetch_add(1, Relaxed);
+            }
+        }
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        for chunk in &inner.chunks {
+            free_untranslated_uploads(chunk);
+        }
+        give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
+        if inner.back != 0 {
+            if !inner.closed {
+                #[cfg(not(test))]
+                super::close(inner.back as This);
+            }
+            held(&BACKS).push(inner.back);
+        }
+    }
+}
+
+/// Frees any boxed upload chunks owned by `OP_UPLOAD` packets in a stream that
+/// was never translated (e.g. a list reset or dropped without closing).
+fn free_untranslated_uploads(stream: &[u64]) {
+    let mut i = 0;
+    while i < stream.len() {
+        let hdr = stream[i];
+        let op = hdr & 0xffff;
+        let len = (hdr >> 16) as usize;
+        if op == OP_UPLOAD && len >= 1 && i + 1 < stream.len() {
+            // SAFETY: raw pointer from `Box::into_raw` in `thin_allocate_upload`,
+            // never consumed by `translate`.
+            unsafe { drop(Box::from_raw(stream[i + 1] as *mut Vec<u8>)) };
+        }
+        i += 1 + len;
+    }
+}
+
+fn give_back(streams: Vec<Vec<u64>>) {
+    let mut words = held(&WORDS);
+    for mut s in streams {
+        if words.len() < 1024 && s.capacity() <= 16 * CHUNK {
+            s.clear();
+            words.push(s);
+        }
+    }
+}
+
+#[cfg(test)]
+fn back_list(_kind: u32) -> This {
+    std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast()
+}
+
+#[cfg(not(test))]
+fn back_list(kind: u32) -> This {
+    if let Some(back) = held(&BACKS).pop() {
+        // SAFETY: recycled backing list owned exclusively by this recording.
+        unsafe { (*(back as *mut List)).kind = kind };
+        return back as This;
+    }
+    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
+    super::close(list);
+    list
+}
+
+fn start() {
+    let default_threads = std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(2, 8))
+        .unwrap_or(4);
+    let threads = std::env::var("LARP_THIN_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default_threads)
+        .clamp(1, 32);
+    for i in 0..threads {
+        let worker = move || {
+            crate::host::frame_thread();
+            loop {
+                let recording = {
+                    let mut ready = held(&READY);
+                    loop {
+                        match ready.pop_front() {
+                            Some(r) => break r,
+                            None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
+                        }
+                    }
+                };
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
+                    crate::host::fail(format_args!("larp-thin worker panicked while translating a command list"));
+                }
+            }
+        };
+        if let Err(e) = std::thread::Builder::new()
+            .name(format!("larp-thin-{i}"))
+            .spawn(worker)
+        {
+            tracing::warn!(error = %e, "thin command lists: worker thread failed to spawn");
+        }
+    }
+    tracing::info!(threads, "thin command lists: started worker pool (LARP_THIN=1)");
+}
+
+/// Closes any unclosed thin lists in `lists`, marks them submitted, waits for
+/// their translation to finish, and returns `(recordings, back_lists)`.
+///
+/// Callers must keep `recordings` alive until the returned `back_lists` have
+/// been detached or executed.
+pub(crate) fn finish_submitted(lists: &[This]) -> (Vec<Arc<Recording>>, Vec<This>) {
+    let mut recordings = Vec::with_capacity(lists.len());
+    for &l in lists {
+        if l.is_null() {
+            continue;
+        }
+        // SAFETY: title passes its lists at submission (not being recorded).
+        let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
+        front.close();
+        front.submitted = true;
+        if let Some(rec) = front.recording.clone() {
+            recordings.push(rec);
+        }
+    }
+    let _zone = larp_tracy::zone!("thin: wait for list translation");
+    let mut backs = Vec::with_capacity(recordings.len());
+    for rec in &recordings {
+        rec.wait();
+        let back = rec.back();
+        if !back.is_null() {
+            backs.push(back);
+        }
+    }
+    (recordings, backs)
+}
+
+/// Flushes a thin list and returns its caught-up backing `List` for `with_recording`.
+pub(super) fn flush_and_back(this: This) -> This {
+    front(this).flush_and_back()
+}
+
+#[inline]
+fn front<'a>(this: This) -> &'a mut Front {
+    // SAFETY: `this` is a thin `List` (single-threaded while recording).
+    unsafe { &mut (*this.cast_mut().cast::<List>()).thin }
+}
+
+fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
+    if items.is_null() || count == 0 {
+        return &[];
+    }
+    // SAFETY: caller passes `count` valid `T`s.
+    unsafe { std::slice::from_raw_parts(items.cast::<u8>(), count * size_of::<T>()) }
+}
+
+#[cfg(not(test))]
+fn at<T>(w: &[u64], from: usize, count: usize) -> *const T {
+    if count == 0 {
+        std::ptr::null()
+    } else {
+        // SAFETY: caller validated `from < w.len()`.
+        unsafe { w.as_ptr().add(from).cast() }
+    }
+}
+
+#[cfg(not(test))]
+fn at_or<T>(w: &[u64], from: usize) -> *const T {
+    if from >= w.len() {
+        std::ptr::null()
+    } else {
+        unsafe { w.as_ptr().add(from).cast() }
+    }
+}
+
+fn snapshot_rtv(handle: u64) -> [u64; RECORD_WORDS] {
+    let mut words = [0u64; RECORD_WORDS];
+    if handle != 0 {
+        // SAFETY: `handle` points to a title `RtvRecord` descriptor slot.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                handle as *const u8,
+                words.as_mut_ptr().cast::<u8>(),
+                size_of::<RtvRecord>(),
+            );
+        }
+    }
+    words
+}
+
+// Packet opcodes.
+const OP_RESET: u64 = 1;
+const OP_CLOSE: u64 = 2;
+const OP_UPLOAD: u64 = 3;
+const OP_DRAW: u64 = 4;
+const OP_DRAW_INDEXED: u64 = 5;
+const OP_DISPATCH: u64 = 6;
+const OP_DISPATCH_X: u64 = 7;
+const OP_DISPATCH_MESH: u64 = 8;
+const OP_DISPATCH_MESH_X: u64 = 9;
+const OP_EXECUTE_INDIRECT: u64 = 10;
+const OP_COPY_BUFFER_REGION: u64 = 11;
+const OP_COPY_TEXTURE_REGION: u64 = 12;
+const OP_COPY_RESOURCE: u64 = 13;
+const OP_COPY_MEMORY: u64 = 14;
+const OP_RESOLVE: u64 = 15;
+const OP_TOPOLOGY: u64 = 16;
+const OP_VIEWPORTS: u64 = 17;
+const OP_SCISSORS: u64 = 18;
+const OP_BLEND_FACTOR: u64 = 19;
+const OP_STENCIL_REF: u64 = 20;
+const OP_DEPTH_BOUNDS: u64 = 21;
+const OP_SET_PIPELINE: u64 = 22;
+const OP_QUAD_MASK: u64 = 23;
+const OP_BARRIER: u64 = 24;
+const OP_BARRIER_GROUPS: u64 = 25;
+const OP_HEAPS: u64 = 26;
+const OP_COMPUTE_TABLE: u64 = 27;
+const OP_GRAPHICS_TABLE: u64 = 28;
+const OP_COMPUTE_CONSTANT: u64 = 29;
+const OP_GRAPHICS_CONSTANT: u64 = 30;
+const OP_COMPUTE_CONSTANTS: u64 = 31;
+const OP_GRAPHICS_CONSTANTS: u64 = 32;
+const OP_COMPUTE_VIEW: u64 = 33;
+const OP_GRAPHICS_VIEW: u64 = 34;
+const OP_COMPUTE_SRV: u64 = 35;
+const OP_GRAPHICS_SRV: u64 = 36;
+const OP_COMPUTE_UAV: u64 = 37;
+const OP_GRAPHICS_UAV: u64 = 38;
+const OP_INDEX_BUFFER: u64 = 39;
+const OP_VERTEX_BUFFERS: u64 = 40;
+const OP_TARGETS: u64 = 41;
+const OP_CLEAR_RTV: u64 = 42;
+const OP_CLEAR_DSV: u64 = 43;
+const OP_WRITE32: u64 = 44;
+const OP_WRITE64: u64 = 45;
+const OP_WAIT_VALUE: u64 = 46;
+const OP_WAIT_VALUE64: u64 = 47;
+const OP_BEGIN_QUERY: u64 = 48;
+const OP_END_QUERY: u64 = 49;
+const OP_RESOLVE_QUERIES: u64 = 50;
+const OP_SYNC_CACHE: u64 = 51;
+const OP_SYNC_WAIT: u64 = 52;
+
+/// Pure state-set opcodes where consecutive identical calls are idempotent.
+#[inline]
+fn is_idempotent_state(op: u64) -> bool {
+    matches!(
+        op,
+        OP_TOPOLOGY
+            | OP_STENCIL_REF
+            | OP_DEPTH_BOUNDS
+            | OP_SET_PIPELINE
+            | OP_QUAD_MASK
+            | OP_COMPUTE_TABLE
+            | OP_GRAPHICS_TABLE
+            | OP_COMPUTE_CONSTANT
+            | OP_GRAPHICS_CONSTANT
+            | OP_COMPUTE_VIEW
+            | OP_GRAPHICS_VIEW
+            | OP_COMPUTE_SRV
+            | OP_GRAPHICS_SRV
+            | OP_COMPUTE_UAV
+            | OP_GRAPHICS_UAV
+    )
+}
+
+#[inline]
+fn repeats(words: &[u64], last: Option<usize>, op: u64, args: &[u64]) -> bool {
+    if !is_idempotent_state(op) {
+        return false;
+    }
+    let Some(at) = last else { return false };
+    let expected_hdr = op | ((args.len() as u64) << 16);
+    words.get(at) == Some(&expected_hdr) && words.get(at + 1..at + 1 + args.len()) == Some(args)
+}
+
+// Thin vtable entry points.
+
+extern "system" fn thin_close(this: This) -> HRESULT {
+    front(this).close();
+    S_OK
+}
+
+extern "system" fn thin_reset(this: This, allocator: This, pipeline: This) -> HRESULT {
+    if allocator.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `this` is one of our lists.
+    let kind = unsafe { (*this.cast::<List>()).kind };
+    front(this).begin(kind, pipeline);
+    S_OK
+}
+
+extern "system" fn thin_reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
+    thin_reset(this, allocator, pipeline)
+}
+
+extern "system" fn thin_allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
+    let size = size as usize;
+    let align = (alignment as usize).max(16);
+    if this.is_null() || !align.is_power_of_two() {
+        return std::ptr::null_mut();
+    }
+    let front = front(this);
+    if front.closed || front.recording.is_none() {
+        return std::ptr::null_mut();
+    }
+    let Some(len) = size.checked_add(align) else {
+        return std::ptr::null_mut();
+    };
+    let mut chunk = vec![0u8; len.max(1)];
+    let base = chunk.as_mut_ptr();
+    let pad = base.align_offset(align);
+    // SAFETY: `pad < align`, so `pad + size <= len`.
+    let place = unsafe { base.add(pad) };
+    front.put(OP_UPLOAD, &[Box::into_raw(Box::new(chunk)) as u64]);
+    place
+}
+
+extern "system" fn thin_draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
+    front(this).put(
+        OP_DRAW,
+        &[
+            u64::from(vertices) | (u64::from(instances) << 32),
+            u64::from(first) | (u64::from(first_instance) << 32),
+        ],
+    );
+}
+
+extern "system" fn thin_draw_indexed(
+    this: This,
+    indices: u32,
+    instances: u32,
+    first: u32,
+    base: i32,
+    first_instance: u32,
+) {
+    front(this).put(
+        OP_DRAW_INDEXED,
+        &[
+            u64::from(indices) | (u64::from(instances) << 32),
+            u64::from(first) | (u64::from(base as u32) << 32),
+            u64::from(first_instance),
+        ],
+    );
+}
+
+extern "system" fn thin_dispatch(this: This, x: u32, y: u32, z: u32) {
+    front(this).put(OP_DISPATCH, &[u64::from(x) | (u64::from(y) << 32), u64::from(z)]);
+}
+
+extern "system" fn thin_dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
+    front(this).put(
+        OP_DISPATCH_X,
+        &[
+            u64::from(x) | (u64::from(y) << 32),
+            u64::from(z) | (u64::from(flags) << 32),
+        ],
+    );
+}
+
+extern "system" fn thin_dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+    front(this).put(OP_DISPATCH_MESH, &[u64::from(x) | (u64::from(y) << 32), u64::from(z)]);
+}
+
+extern "system" fn thin_dispatch_mesh_x(this: This, x: u32, flags: u64, indirect: u64, payload: u64) {
+    front(this).put(OP_DISPATCH_MESH_X, &[u64::from(x), flags, indirect, payload]);
+}
+
+extern "system" fn thin_execute_indirect(
+    this: This,
+    signature: This,
+    max: u32,
+    arguments: This,
+    offset: u64,
+    count: This,
+    count_offset: u64,
+) {
+    front(this).put(
+        OP_EXECUTE_INDIRECT,
+        &[
+            signature as u64,
+            u64::from(max),
+            arguments as u64,
+            offset,
+            count as u64,
+            count_offset,
+        ],
+    );
+}
+
+extern "system" fn thin_copy_buffer_region(
+    this: This,
+    dst: This,
+    dst_offset: u64,
+    src: This,
+    src_offset: u64,
+    len: u64,
+) {
+    front(this).put(
+        OP_COPY_BUFFER_REGION,
+        &[dst as u64, dst_offset, src as u64, src_offset, len],
+    );
+}
+
+extern "system" fn thin_copy_texture_region(
+    this: This,
+    dst: *const CopyLocation,
+    x: u32,
+    y: u32,
+    z: u32,
+    src: *const CopyLocation,
+    source_box: *const [u32; 6],
+) {
+    if dst.is_null() || src.is_null() {
+        return;
+    }
+    let boxed = !source_box.is_null();
+    front(this).put_with(
+        OP_COPY_TEXTURE_REGION,
+        &[
+            u64::from(x) | (u64::from(y) << 32),
+            u64::from(z) | (u64::from(boxed) << 32),
+        ],
+        &[
+            bytes_of(dst, 1),
+            bytes_of(src, 1),
+            bytes_of(source_box, usize::from(boxed)),
+        ],
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+extern "system" fn thin_copy_texture_region_x(
+    this: This,
+    dst: *const CopyLocation,
+    x: u32,
+    y: u32,
+    z: u32,
+    src: *const CopyLocation,
+    source_box: *const [u32; 6],
+    _flags: u32,
+) {
+    thin_copy_texture_region(this, dst, x, y, z, src, source_box);
+}
+
+extern "system" fn thin_copy_resource(this: This, dst: This, src: This) {
+    front(this).put(OP_COPY_RESOURCE, &[dst as u64, src as u64]);
+}
+
+extern "system" fn thin_copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
+    thin_copy_resource(this, dst, src);
+}
+
+extern "system" fn thin_copy_memory(this: This, dst: u64, src: u64, len: u64, flags: u32) {
+    front(this).put(OP_COPY_MEMORY, &[dst, src, len, u64::from(flags)]);
+}
+
+extern "system" fn thin_resolve(this: This, dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32) {
+    front(this).put(
+        OP_RESOLVE,
+        &[
+            dst as u64,
+            src as u64,
+            u64::from(dst_sub) | (u64::from(src_sub) << 32),
+            u64::from(format),
+        ],
+    );
+}
+
+extern "system" fn thin_topology(this: This, topology: u32) {
+    front(this).put(OP_TOPOLOGY, &[u64::from(topology)]);
+}
+
+extern "system" fn thin_viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
+    let count = if items.is_null() { 0 } else { count };
+    front(this).put_with(OP_VIEWPORTS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
+}
+
+extern "system" fn thin_scissors(this: This, count: u32, items: *const RECT) {
+    let count = if items.is_null() { 0 } else { count };
+    front(this).put_with(OP_SCISSORS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
+}
+
+extern "system" fn thin_blend_factor(this: This, factor: *const [f32; 4]) {
+    let given = !factor.is_null();
+    front(this).put_with(
+        OP_BLEND_FACTOR,
+        &[u64::from(given)],
+        &[bytes_of(factor, usize::from(given))],
+    );
+}
+
+extern "system" fn thin_stencil_ref(this: This, reference: u32) {
+    front(this).put(OP_STENCIL_REF, &[u64::from(reference)]);
+}
+
+extern "system" fn thin_depth_bounds(this: This, min: f32, max: f32) {
+    front(this).put(
+        OP_DEPTH_BOUNDS,
+        &[u64::from(min.to_bits()) | (u64::from(max.to_bits()) << 32)],
+    );
+}
+
+extern "system" fn thin_set_pipeline(this: This, pipeline: This) {
+    front(this).put(OP_SET_PIPELINE, &[pipeline as u64]);
+}
+
+extern "system" fn thin_quad_mask(this: This, mask: u64) {
+    front(this).put(OP_QUAD_MASK, &[mask]);
+}
+
+extern "system" fn thin_barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    if !barriers.is_null() && count > 0 {
+        front(this).put_with(OP_BARRIER, &[u64::from(count)], &[bytes_of(barriers, count as usize)]);
+    }
+    0
+}
+
+extern "system" fn thin_barrier_groups(this: This, count: u32, groups: *const u8) {
+    if count == 0 {
+        return;
+    }
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    SCRATCH.with_borrow_mut(|buf| {
+        let packed_count = crate::barriers::pack_groups(count, groups, buf);
+        front(this).put_with(
+            OP_BARRIER_GROUPS,
+            &[u64::from(packed_count), buf.len() as u64],
+            &[buf.as_slice()],
+        );
+    });
+}
+
+extern "system" fn thin_heaps(this: This, count: u32, items: *const This) {
+    let count = if items.is_null() { 0 } else { count };
+    front(this).put_with(OP_HEAPS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
+}
+
+extern "system" fn thin_compute_table(this: This, slot: u32, handle: u64) {
+    front(this).put(OP_COMPUTE_TABLE, &[u64::from(slot), handle]);
+}
+
+extern "system" fn thin_graphics_table(this: This, slot: u32, handle: u64) {
+    front(this).put(OP_GRAPHICS_TABLE, &[u64::from(slot), handle]);
+}
+
+extern "system" fn thin_compute_constant(this: This, slot: u32, value: u32, offset: u32) {
+    front(this).put(
+        OP_COMPUTE_CONSTANT,
+        &[u64::from(slot) | (u64::from(offset) << 32), u64::from(value)],
+    );
+}
+
+extern "system" fn thin_graphics_constant(this: This, slot: u32, value: u32, offset: u32) {
+    front(this).put(
+        OP_GRAPHICS_CONSTANT,
+        &[u64::from(slot) | (u64::from(offset) << 32), u64::from(value)],
+    );
+}
+
+fn put_constants(this: This, op: u64, slot: u32, count: u32, values: *const u32, offset: u32) {
+    let count = if values.is_null() { 0 } else { count };
+    front(this).put_with(
+        op,
+        &[u64::from(slot) | (u64::from(offset) << 32), u64::from(count)],
+        &[bytes_of(values, count as usize)],
+    );
+}
+
+extern "system" fn thin_compute_constants(this: This, slot: u32, count: u32, values: *const u32, offset: u32) {
+    put_constants(this, OP_COMPUTE_CONSTANTS, slot, count, values, offset);
+}
+
+extern "system" fn thin_graphics_constants(this: This, slot: u32, count: u32, values: *const u32, offset: u32) {
+    put_constants(this, OP_GRAPHICS_CONSTANTS, slot, count, values, offset);
+}
+
+extern "system" fn thin_compute_view(this: This, slot: u32, address: u64) {
+    front(this).put(OP_COMPUTE_VIEW, &[u64::from(slot), address]);
+}
+
+extern "system" fn thin_graphics_view(this: This, slot: u32, address: u64) {
+    front(this).put(OP_GRAPHICS_VIEW, &[u64::from(slot), address]);
+}
+
+extern "system" fn thin_compute_srv(this: This, slot: u32, address: u64) {
+    front(this).put(OP_COMPUTE_SRV, &[u64::from(slot), address]);
+}
+
+extern "system" fn thin_graphics_srv(this: This, slot: u32, address: u64) {
+    front(this).put(OP_GRAPHICS_SRV, &[u64::from(slot), address]);
+}
+
+extern "system" fn thin_compute_uav(this: This, slot: u32, address: u64) {
+    front(this).put(OP_COMPUTE_UAV, &[u64::from(slot), address]);
+}
+
+extern "system" fn thin_graphics_uav(this: This, slot: u32, address: u64) {
+    front(this).put(OP_GRAPHICS_UAV, &[u64::from(slot), address]);
+}
+
+extern "system" fn thin_index_buffer(this: This, view: *const IndexView) {
+    let given = !view.is_null();
+    front(this).put_with(
+        OP_INDEX_BUFFER,
+        &[u64::from(given)],
+        &[bytes_of(view, usize::from(given))],
+    );
+}
+
+extern "system" fn thin_vertex_buffers(this: This, start: u32, count: u32, views: *const VertexView) {
+    let given = !views.is_null();
+    front(this).put_with(
+        OP_VERTEX_BUFFERS,
+        &[u64::from(start) | (u64::from(count) << 32), u64::from(given)],
+        &[bytes_of(views, count as usize)],
+    );
+}
+
+extern "system" fn thin_targets(
+    this: This,
+    count: u32,
+    handles: *const u64,
+    one_range: i32,
+    depth: *const u64,
+) {
+    let count = if handles.is_null() { 0 } else { (count as usize).min(8) };
+    // SAFETY: title passes a depth handle pointer or null.
+    let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
+    let mut records = [0u64; RECORD_WORDS * 9];
+    let mut present = 0u64;
+    for i in 0..count {
+        // SAFETY: title passes `count` handles, or the base of a 128-byte-strided range.
+        let handle = unsafe {
+            if one_range != 0 {
+                *handles + 128 * i as u64
+            } else {
+                *handles.add(i)
+            }
+        };
+        present |= u64::from(handle != 0) << i;
+        records[i * RECORD_WORDS..(i + 1) * RECORD_WORDS].copy_from_slice(&snapshot_rtv(handle));
+    }
+    records[count * RECORD_WORDS..(count + 1) * RECORD_WORDS].copy_from_slice(&snapshot_rtv(depth));
+    let used = &records[..(count + 1) * RECORD_WORDS];
+    front(this).put_with(
+        OP_TARGETS,
+        &[count as u64, present, u64::from(depth != 0)],
+        &[bytes_of(used.as_ptr(), used.len())],
+    );
+}
+
+extern "system" fn thin_clear_rtv(
+    this: This,
+    handle: u64,
+    color: *const [f32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    if handle == 0 || color.is_null() {
+        return;
+    }
+    let count = if rects.is_null() { 0 } else { count };
+    let view = snapshot_rtv(handle);
+    front(this).put_with(
+        OP_CLEAR_RTV,
+        &[u64::from(count)],
+        &[
+            bytes_of(view.as_ptr(), RECORD_WORDS),
+            bytes_of(color, 1),
+            bytes_of(rects, count as usize),
+        ],
+    );
+}
+
+extern "system" fn thin_clear_dsv(
+    this: This,
+    handle: u64,
+    flags: u32,
+    depth: f32,
+    stencil: u8,
+    count: u32,
+    rects: *const Rect,
+) {
+    if handle == 0 || flags & 3 == 0 {
+        return;
+    }
+    let count = if rects.is_null() { 0 } else { count };
+    let view = snapshot_rtv(handle);
+    front(this).put_with(
+        OP_CLEAR_DSV,
+        &[
+            u64::from(count),
+            u64::from(flags) | (u64::from(stencil) << 32),
+            u64::from(depth.to_bits()),
+        ],
+        &[
+            bytes_of(view.as_ptr(), RECORD_WORDS),
+            bytes_of(rects, count as usize),
+        ],
+    );
+}
+
+extern "system" fn thin_write32(this: This, address: u64, value: u32, flush: u32, flags: u32) {
+    front(this).put(
+        OP_WRITE32,
+        &[address, u64::from(value) | (u64::from(flush) << 32), u64::from(flags)],
+    );
+}
+
+extern "system" fn thin_write64(this: This, address: u64, value: u64, flush: u32, flags: u32) {
+    front(this).put(
+        OP_WRITE64,
+        &[address, value, u64::from(flush) | (u64::from(flags) << 32)],
+    );
+}
+
+extern "system" fn thin_wait_value(
+    this: This,
+    address: u64,
+    comparison: u32,
+    reference: u32,
+    mask: u32,
+    flags: u32,
+) {
+    front(this).put(
+        OP_WAIT_VALUE,
+        &[
+            address,
+            u64::from(comparison) | (u64::from(reference) << 32),
+            u64::from(mask) | (u64::from(flags) << 32),
+        ],
+    );
+}
+
+extern "system" fn thin_wait_value64(this: This, address: u64, comparison: u32, reference: u64, flags: u32) {
+    front(this).put(
+        OP_WAIT_VALUE64,
+        &[address, reference, u64::from(comparison) | (u64::from(flags) << 32)],
+    );
+}
+
+extern "system" fn thin_begin_query(this: This, heap: This, kind: u32, index: u32) {
+    front(this).put(
+        OP_BEGIN_QUERY,
+        &[heap as u64, u64::from(kind) | (u64::from(index) << 32)],
+    );
+}
+
+extern "system" fn thin_end_query(this: This, heap: This, kind: u32, index: u32) {
+    front(this).put(
+        OP_END_QUERY,
+        &[heap as u64, u64::from(kind) | (u64::from(index) << 32)],
+    );
+}
+
+extern "system" fn thin_resolve_queries(
+    this: This,
+    heap: This,
+    kind: u32,
+    first: u32,
+    count: u32,
+    buffer: This,
+    offset: u64,
+) {
+    front(this).put(
+        OP_RESOLVE_QUERIES,
+        &[
+            heap as u64,
+            u64::from(kind) | (u64::from(first) << 32),
+            u64::from(count),
+            buffer as u64,
+            offset,
+        ],
+    );
+}
+
+extern "system" fn thin_sync_cache(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    front(this).put(
+        OP_SYNC_CACHE,
+        &[u64::from(flags) | (u64::from(control) << 32), address, size],
+    );
+}
+
+extern "system" fn thin_sync_wait(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    front(this).put(
+        OP_SYNC_WAIT,
+        &[u64::from(flags) | (u64::from(control) << 32), address, size],
+    );
+}
+
+/// Replays one chunk of thin packets onto the backing `List`.
+#[cfg(not(test))]
+fn translate(list: This, stream: &[u64], abandoned: impl Fn() -> bool) -> bool {
+    let mut i = 0usize;
+    let mut calls = 0u64;
+    let mut closed = false;
+    let mut skip = abandoned();
+    while i < stream.len() {
+        let hdr = stream[i];
+        let op = hdr & 0xffff;
+        let len = (hdr >> 16) as usize;
+        let w = &stream[i + 1..i + 1 + len];
+        i += 1 + len;
+        calls += 1;
+        if calls & 63 == 0 {
+            skip = abandoned();
+        }
+        if op == OP_UPLOAD {
+            // SAFETY: boxed `Vec<u8>` allocated by `thin_allocate_upload`, named once.
+            let chunk = *unsafe { Box::from_raw(w[0] as *mut Vec<u8>) };
+            super::push_upload_chunk(list, chunk);
+            continue;
+        }
+        if skip && op != OP_CLOSE && op != OP_RESET {
+            continue;
+        }
+        match op {
+            OP_RESET => {
+                let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+                super::reset(list, allocator, w[0] as This);
+            }
+            OP_CLOSE => {
+                super::close(list);
+                closed = true;
+            }
+            OP_DRAW => state::draw(list, w[0] as u32, (w[0] >> 32) as u32, w[1] as u32, (w[1] >> 32) as u32),
+            OP_DRAW_INDEXED => state::draw_indexed(
+                list,
+                w[0] as u32,
+                (w[0] >> 32) as u32,
+                w[1] as u32,
+                (w[1] >> 32) as i32,
+                w[2] as u32,
+            ),
+            OP_DISPATCH => state::dispatch(list, w[0] as u32, (w[0] >> 32) as u32, w[1] as u32),
+            OP_DISPATCH_X => super::dispatch_x(
+                list,
+                w[0] as u32,
+                (w[0] >> 32) as u32,
+                w[1] as u32,
+                (w[1] >> 32) as u32,
+            ),
+            OP_DISPATCH_MESH => state::dispatch_mesh(list, w[0] as u32, (w[0] >> 32) as u32, w[1] as u32),
+            OP_DISPATCH_MESH_X => state::dispatch_mesh_x(list, w[0] as u32, w[1], w[2], w[3]),
+            OP_EXECUTE_INDIRECT => super::execute_indirect(
+                list,
+                w[0] as This,
+                w[1] as u32,
+                w[2] as This,
+                w[3],
+                w[4] as This,
+                w[5],
+            ),
+            OP_COPY_BUFFER_REGION => super::copy_buffer_region(list, w[0] as This, w[1], w[2] as This, w[3], w[4]),
+            OP_COPY_TEXTURE_REGION => {
+                let x = w[0] as u32;
+                let y = (w[0] >> 32) as u32;
+                let z = w[1] as u32;
+                let boxed = (w[1] >> 32) != 0;
+                let loc_words = size_of::<CopyLocation>().div_ceil(8);
+                let dst: *const CopyLocation = at(w, 2, 1);
+                let src: *const CopyLocation = at(w, 2 + loc_words, 1);
+                let sbox: *const [u32; 6] = if boxed {
+                    at(w, 2 + 2 * loc_words, 1)
+                } else {
+                    std::ptr::null()
+                };
+                super::copy_texture_region(list, dst, x, y, z, src, sbox);
+            }
+            OP_COPY_RESOURCE => super::copy_resource(list, w[0] as This, w[1] as This),
+            OP_COPY_MEMORY => super::copy_memory(list, w[0], w[1], w[2], w[3] as u32),
+            OP_RESOLVE => super::resolve(
+                list,
+                w[0] as This,
+                w[2] as u32,
+                w[1] as This,
+                (w[2] >> 32) as u32,
+                w[3] as u32,
+            ),
+            OP_TOPOLOGY => state::topology(list, w[0] as u32),
+            OP_VIEWPORTS => state::viewports(list, w[0] as u32, at(w, 1, w[0] as usize)),
+            OP_SCISSORS => state::scissors(list, w[0] as u32, at(w, 1, w[0] as usize)),
+            OP_BLEND_FACTOR => state::blend_factor(list, at(w, 1, w[0] as usize)),
+            OP_STENCIL_REF => state::stencil_ref(list, w[0] as u32),
+            OP_DEPTH_BOUNDS => state::depth_bounds(
+                list,
+                f32::from_bits(w[0] as u32),
+                f32::from_bits((w[0] >> 32) as u32),
+            ),
+            OP_SET_PIPELINE => super::set_pipeline(list, w[0] as This),
+            OP_QUAD_MASK => state::quad_mask(list, w[0]),
+            OP_BARRIER => {
+                let _ = super::barrier(list, w[0] as u32, at_or(w, 1));
+            }
+            OP_BARRIER_GROUPS => {
+                let packed_count = w[0] as u32;
+                let byte_len = w[1] as usize;
+                if let Some(host) = super::host_list(list) {
+                    let bytes = if byte_len == 0 {
+                        &[][..]
+                    } else {
+                        // SAFETY: `w[2..]` holds at least `byte_len` packed bytes.
+                        unsafe { std::slice::from_raw_parts(w.as_ptr().add(2).cast::<u8>(), byte_len) }
+                    };
+                    let _orders = crate::barriers::title_packed_groups(host, packed_count, bytes);
+                    #[cfg(feature = "diagnostics")]
+                    if _orders {
+                        crate::barriers::title_ordered_indirect(host);
+                    }
+                }
+            }
+            OP_HEAPS => state::heaps(list, w[0] as u32, at(w, 1, w[0] as usize)),
+            OP_COMPUTE_TABLE => state::compute_table(list, w[0] as u32, w[1]),
+            OP_GRAPHICS_TABLE => state::graphics_table(list, w[0] as u32, w[1]),
+            OP_COMPUTE_CONSTANT => state::compute_constant(list, w[0] as u32, w[1] as u32, (w[0] >> 32) as u32),
+            OP_GRAPHICS_CONSTANT => state::graphics_constant(list, w[0] as u32, w[1] as u32, (w[0] >> 32) as u32),
+            OP_COMPUTE_CONSTANTS => {
+                state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+            }
+            OP_GRAPHICS_CONSTANTS => {
+                state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+            }
+            OP_COMPUTE_VIEW => state::compute_view(list, w[0] as u32, w[1]),
+            OP_GRAPHICS_VIEW => state::graphics_view(list, w[0] as u32, w[1]),
+            OP_COMPUTE_SRV => state::compute_srv(list, w[0] as u32, w[1]),
+            OP_GRAPHICS_SRV => state::graphics_srv(list, w[0] as u32, w[1]),
+            OP_COMPUTE_UAV => state::compute_uav(list, w[0] as u32, w[1]),
+            OP_GRAPHICS_UAV => state::graphics_uav(list, w[0] as u32, w[1]),
+            OP_INDEX_BUFFER => state::index_buffer(list, at(w, 1, w[0] as usize)),
+            OP_VERTEX_BUFFERS => state::vertex_buffers(
+                list,
+                w[0] as u32,
+                (w[0] >> 32) as u32,
+                if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() },
+            ),
+            OP_TARGETS => {
+                let count = (w[0] as usize).min(8);
+                let present = w[1];
+                let has_depth = w[2] != 0;
+                let mut handles = [0u64; 8];
+                for (k, h) in handles.iter_mut().enumerate().take(count) {
+                    if (present >> k) & 1 != 0 {
+                        // SAFETY: `w[3 + k * RECORD_WORDS..]` holds the snapshotted `RtvRecord`.
+                        *h = unsafe { w.as_ptr().add(3 + k * RECORD_WORDS) as u64 };
+                    }
+                }
+                let depth_handle = if has_depth {
+                    unsafe { w.as_ptr().add(3 + count * RECORD_WORDS) as u64 }
+                } else {
+                    0
+                };
+                let depth_ptr = if has_depth { &raw const depth_handle } else { std::ptr::null() };
+                state::targets(
+                    list,
+                    count as u32,
+                    if count > 0 { handles.as_ptr() } else { std::ptr::null() },
+                    0,
+                    depth_ptr,
+                );
+            }
+            OP_CLEAR_RTV => {
+                let count = w[0] as u32;
+                // SAFETY: `w[1..]` holds `[RtvRecord, [f32; 4], [Rect; count]]`.
+                let handle = unsafe { w.as_ptr().add(1) as u64 };
+                let color: *const [f32; 4] = at(w, 1 + RECORD_WORDS, 1);
+                let rects: *const Rect = at(w, 1 + RECORD_WORDS + 2, count as usize);
+                super::clear_rtv(list, handle, color, count, rects);
+            }
+            OP_CLEAR_DSV => {
+                let count = w[0] as u32;
+                let flags = w[1] as u32;
+                let stencil = (w[1] >> 32) as u8;
+                let depth = f32::from_bits(w[2] as u32);
+                // SAFETY: `w[3..]` holds `[RtvRecord, [Rect; count]]`.
+                let handle = unsafe { w.as_ptr().add(3) as u64 };
+                let rects: *const Rect = at(w, 3 + RECORD_WORDS, count as usize);
+                super::clear_dsv(list, handle, flags, depth, stencil, count, rects);
+            }
+            OP_WRITE32 => super::write32(list, w[0], w[1] as u32, (w[1] >> 32) as u32, w[2] as u32),
+            OP_WRITE64 => super::write64(list, w[0], w[1], w[2] as u32, (w[2] >> 32) as u32),
+            OP_WAIT_VALUE => super::wait_value(
+                list,
+                w[0],
+                w[1] as u32,
+                (w[1] >> 32) as u32,
+                w[2] as u32,
+                (w[2] >> 32) as u32,
+            ),
+            OP_WAIT_VALUE64 => super::wait_value64(list, w[0], w[2] as u32, w[1], (w[2] >> 32) as u32),
+            OP_BEGIN_QUERY => super::begin_query(list, w[0] as This, w[1] as u32, (w[1] >> 32) as u32),
+            OP_END_QUERY => super::end_query(list, w[0] as This, w[1] as u32, (w[1] >> 32) as u32),
+            OP_RESOLVE_QUERIES => super::resolve_queries(
+                list,
+                w[0] as This,
+                w[1] as u32,
+                (w[1] >> 32) as u32,
+                w[2] as u32,
+                w[3] as This,
+                w[4],
+            ),
+            OP_SYNC_CACHE => super::sync_cache(list, w[0] as u32, (w[0] >> 32) as u32, w[1], w[2]),
+            OP_SYNC_WAIT => super::sync_wait(list, w[0] as u32, (w[0] >> 32) as u32, w[1], w[2]),
+            _ => {}
+        }
+    }
+    closed
+}
+
+const THIN_METHODS: [(usize, *const ()); 52] = [
+    (0, super::list_query as *const ()),
+    (2, super::list_release as *const ()),
+    (7, object::parent_device as *const ()),
+    (8, super::list_type as *const ()),
+    (9, thin_close as *const ()),
+    (10, thin_reset as *const ()),
+    (12, thin_draw as *const ()),
+    (13, thin_draw_indexed as *const ()),
+    (14, thin_dispatch as *const ()),
+    (15, thin_copy_buffer_region as *const ()),
+    (16, thin_copy_texture_region as *const ()),
+    (17, thin_copy_resource as *const ()),
+    (19, thin_resolve as *const ()),
+    (20, thin_topology as *const ()),
+    (21, thin_viewports as *const ()),
+    (22, thin_scissors as *const ()),
+    (23, thin_blend_factor as *const ()),
+    (24, thin_stencil_ref as *const ()),
+    (25, thin_set_pipeline as *const ()),
+    (26, thin_barrier as *const ()),
+    (32, thin_heaps as *const ()),
+    (33, super::ignored_state as *const ()),
+    (34, super::ignored_state as *const ()),
+    (35, thin_compute_table as *const ()),
+    (36, thin_graphics_table as *const ()),
+    (37, thin_compute_constant as *const ()),
+    (38, thin_graphics_constant as *const ()),
+    (39, thin_compute_constants as *const ()),
+    (40, thin_graphics_constants as *const ()),
+    (41, thin_compute_view as *const ()),
+    (42, thin_graphics_view as *const ()),
+    (43, thin_compute_srv as *const ()),
+    (44, thin_graphics_srv as *const ()),
+    (45, thin_compute_uav as *const ()),
+    (46, thin_graphics_uav as *const ()),
+    (47, thin_index_buffer as *const ()),
+    (48, thin_vertex_buffers as *const ()),
+    (50, thin_targets as *const ()),
+    (51, thin_clear_dsv as *const ()),
+    (52, thin_clear_rtv as *const ()),
+    (59, thin_execute_indirect as *const ()),
+    (60, thin_copy_memory as *const ()),
+    (68, thin_depth_bounds as *const ()),
+    (69, thin_write32 as *const ()),
+    (70, thin_write64 as *const ()),
+    (71, thin_wait_value as *const ()),
+    (72, thin_wait_value64 as *const ()),
+    (73, super::ignored_state as *const ()),
+    (83, thin_copy_texture_region_x as *const ()),
+    (84, thin_copy_resource_x as *const ()),
+    (124, super::ignored_state as *const ()),
+    (127, thin_dispatch_mesh as *const ()),
+];
+
+const THIN_MORE_METHODS: [(usize, *const ()); 9] = [
+    (28, thin_begin_query as *const ()),
+    (29, thin_end_query as *const ()),
+    (30, thin_resolve_queries as *const ()),
+    (78, thin_dispatch_x as *const ()),
+    (98, thin_dispatch_mesh_x as *const ()),
+    (99, super::driver_hint as *const ()),
+    (129, thin_sync_cache as *const ()),
+    (130, thin_sync_wait as *const ()),
+    (137, thin_reset_x as *const ()),
+];
+
+const THIN_NEWER_METHODS: [(usize, *const ()); 3] = [
+    (142, thin_quad_mask as *const ()),
+    (146, thin_barrier_groups as *const ()),
+    (148, thin_allocate_upload as *const ()),
+];
+
+pub(super) const fn table(newer: bool) -> [*const (); 160] {
+    let mut f = object::d3d12_object(object::missing_table::<LIST, 160>());
+    let mut i = 0;
+    while i < THIN_METHODS.len() + THIN_MORE_METHODS.len() {
+        let (slot, method) = if i < THIN_METHODS.len() {
+            THIN_METHODS[i]
+        } else {
+            THIN_MORE_METHODS[i - THIN_METHODS.len()]
+        };
+        f[if newer { super::newer_slot(slot) } else { slot }] = method;
+        i += 1;
+    }
+    let mut i = 0;
+    while newer && i < THIN_NEWER_METHODS.len() {
+        f[THIN_NEWER_METHODS[i].0] = THIN_NEWER_METHODS[i].1;
+        i += 1;
+    }
+    f
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static LOG: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+    pub(super) fn translate(_list: This, stream: &[u64], abandoned: impl Fn() -> bool) -> bool {
+        let mut i = 0;
+        let mut closed = false;
+        while i < stream.len() {
+            let hdr = stream[i];
+            let op = hdr & 0xffff;
+            let len = (hdr >> 16) as usize;
+            i += 1 + len;
+            if abandoned() && op != OP_CLOSE && op != OP_RESET {
+                continue;
+            }
+            held(&LOG).push(op);
+            if op == OP_CLOSE {
+                closed = true;
+            }
+        }
+        closed
+    }
+
+    #[test]
+    fn thin_front_coalesces_repeats_and_replays_in_order() {
+        held(&LOG).clear();
+        let mut f = Front::default();
+        f.begin(0, std::ptr::null());
+        f.put(OP_TOPOLOGY, &[4]);
+        f.put(OP_TOPOLOGY, &[4]); // coalesced
+        f.put(OP_TOPOLOGY, &[3]); // distinct -> kept
+        f.put(OP_DRAW, &[3, 0]);
+        f.put(OP_DRAW, &[3, 0]); // draws never coalesced
+        f.close();
+
+        let rec = f.recording.clone().unwrap();
+        // Drain directly on this thread (no background worker needed in unit test).
+        rec.run();
+        rec.wait();
+
+        let ops = std::mem::take(&mut *held(&LOG));
+        assert_eq!(ops, vec![OP_RESET, OP_TOPOLOGY, OP_TOPOLOGY, OP_DRAW, OP_DRAW, OP_CLOSE]);
+    }
+}

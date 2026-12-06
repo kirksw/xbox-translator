@@ -1322,6 +1322,86 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     })
 }
 
+/// Packs `count` enhanced barrier groups (`groups`) into a flat, 8-byte-aligned
+/// byte buffer for deferred replay by thin command lists (`LARP_THIN=1`).
+///
+/// Returns the packed group count, or `u32::MAX` if `groups` is null or exceeds
+/// [`MOST_GROUPS`] (so replay passes null to [`title_groups`] and emits [`FULL`]).
+pub(crate) fn pack_groups(count: u32, groups: *const u8, out: &mut Vec<u8>) -> u32 {
+    out.clear();
+    if count == 0 {
+        return 0;
+    }
+    if groups.is_null() || count > MOST_GROUPS {
+        return u32::MAX;
+    }
+    // SAFETY: the title passes `count` barrier groups.
+    let slice = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+    for g in slice {
+        let valid = !g.records.is_null() && g.count > 0 && g.count <= MOST_RECORDS;
+        let elem_size = if valid {
+            match g.kind {
+                GROUP_BUFFER => size_of::<BufferRecord>(),
+                GROUP_TEXTURE => size_of::<TextureRecord>(),
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        let payload_len = elem_size * (g.count as usize);
+        let header: [u32; 4] = [g.kind, g.count, payload_len as u32, u32::from(valid)];
+        // SAFETY: plain `[u32; 4]` header bytes.
+        let header_bytes = unsafe {
+            std::slice::from_raw_parts(header.as_ptr().cast::<u8>(), size_of_val(&header))
+        };
+        out.extend_from_slice(header_bytes);
+        if payload_len > 0 {
+            // SAFETY: `g.records` points to `g.count` valid records of `elem_size`.
+            let payload = unsafe { std::slice::from_raw_parts(g.records, payload_len) };
+            out.extend_from_slice(payload);
+            let pad = (8 - (payload_len & 7)) & 7;
+            out.resize(out.len() + pad, 0);
+        }
+    }
+    count
+}
+
+/// Replays enhanced barrier groups previously packed by [`pack_groups`] through
+/// [`title_groups`].
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn title_packed_groups(list: &HostList, count: u32, packed: &[u8]) -> bool {
+    if count == 0 {
+        return false;
+    }
+    if count == u32::MAX {
+        return title_groups(list, 1, std::ptr::null());
+    }
+    let mut groups: Vec<Group> = Vec::with_capacity(count as usize);
+    let mut off = 0usize;
+    for _ in 0..count {
+        if off + 16 > packed.len() {
+            return title_groups(list, 1, std::ptr::null());
+        }
+        // SAFETY: `off + 16 <= packed.len()`, reading unaligned `[u32; 4]`.
+        let header: [u32; 4] = unsafe { packed.as_ptr().add(off).cast::<[u32; 4]>().read_unaligned() };
+        off += 16;
+        let [kind, gcount, payload_len, valid] = header;
+        let payload_len = payload_len as usize;
+        if off + payload_len > packed.len() {
+            return title_groups(list, 1, std::ptr::null());
+        }
+        let records = if valid != 0 && payload_len > 0 {
+            // SAFETY: points into `packed`, which stays alive for `title_groups`.
+            unsafe { packed.as_ptr().add(off) }
+        } else {
+            std::ptr::null()
+        };
+        groups.push(Group { kind, count: gcount, records });
+        off += (payload_len + 7) & !7;
+    }
+    title_groups(list, groups.len() as u32, groups.as_ptr().cast())
+}
+
 /// A legacy transition of the title's (`ResourceBarrier`) of title texture
 /// `resource` from state `before` to `after`, of one subresource or all
 /// (`u32::MAX`): the texture barrier between the layouts the specification

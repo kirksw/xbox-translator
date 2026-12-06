@@ -134,6 +134,8 @@ struct List {
     /// The title's waits for earlier work (pipeline sync 0x420) recorded
     /// since its last reset ([`sync_wait`]).
     syncs: std::sync::atomic::AtomicU32,
+    /// Opt-in thin command list front end (`LARP_THIN=1`).
+    thin: thin::Front,
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -234,9 +236,17 @@ pub(crate) fn with_recording<R>(
     // SAFETY: the title passes a command list, ours or not: an object whose first field is
     // its function table.
     let table = unsafe { this.cast::<*const ()>().read() };
-    if table != LIST_FUNCTIONS.0.as_ptr().cast() && table != NEWER_LIST_FUNCTIONS.0.as_ptr().cast() {
+    let this = if table == THIN_FUNCTIONS.0.as_ptr().cast() || table == NEWER_THIN_FUNCTIONS.0.as_ptr().cast() {
+        let back = thin::flush_and_back(this);
+        if back.is_null() {
+            return None;
+        }
+        back
+    } else if table == LIST_FUNCTIONS.0.as_ptr().cast() || table == NEWER_LIST_FUNCTIONS.0.as_ptr().cast() {
+        this
+    } else {
         return None;
-    }
+    };
     let ptr = this.cast_mut().cast::<List>();
     // SAFETY: one of our lists, by its table; single-threaded while recording.
     let host = unsafe { (*ptr).host.as_ref() }?;
@@ -936,6 +946,68 @@ pub(crate) extern "system" fn create_list_x(
     new_list(desc.kind, allocator, pipeline, iid, out)
 }
 
+/// Transfers an upload chunk allocated on a thin front list into the backing
+/// list's [`UploadArena`] so its memory stays alive until detached/reset.
+#[cfg_attr(test, allow(dead_code))]
+fn push_upload_chunk(this: This, chunk: Vec<u8>) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: `this` is a backing `List` owned exclusively by the thin worker.
+    unsafe { (*this.cast_mut().cast::<List>()).uploads.chunks.push(chunk) };
+}
+
+/// Allocates a new [`List`] (`is_thin = true` uses the thin capture vtable and
+/// skips allocating a `HostList` on the front end).
+fn boxed(kind: u32, pipeline: This, is_thin: bool) -> Box<List> {
+    let newer = crate::device::newer();
+    let object = match (is_thin, newer) {
+        (true, true) => Object::new(&NEWER_THIN_FUNCTIONS),
+        (true, false) => Object::new(&THIN_FUNCTIONS),
+        (false, true) => Object::new(&NEWER_LIST_FUNCTIONS),
+        (false, false) => Object::new(&LIST_FUNCTIONS),
+    };
+    let mut list = Box::new(List {
+        object,
+        kind,
+        put: [0; 5],
+        reserved: [0; 64],
+        graphics_root_headers: [0; 128],
+        compute_root_headers: [0; 128],
+        pipeline_shadow: [0; 8],
+        newer: [0; 256],
+        uploads: Default::default(),
+        host: if is_thin {
+            None
+        } else {
+            crate::host::host().and_then(|h| match h.new_list() {
+                Ok(list) => Some(list),
+                Err(e) => {
+                    tracing::warn!(error = %e, "command lists: no host command list");
+                    None
+                }
+            })
+        },
+        state: {
+            let mut state = crate::draw::State::default();
+            if !is_thin {
+                state.set_pipeline(pipeline);
+            }
+            state
+        },
+        earlier: Vec::new(),
+        gate: Vec::new(),
+        taken: std::sync::atomic::AtomicBool::new(false),
+        worked: std::sync::atomic::AtomicBool::new(false),
+        syncs: std::sync::atomic::AtomicU32::new(0),
+        thin: thin::Front::default(),
+    });
+    if is_thin {
+        list.thin.begin(kind, pipeline);
+    }
+    list
+}
+
 /// `pipeline` is the list's initial pipeline (null: none), bound until the
 /// title sets another, as after a reset.
 fn new_list(
@@ -949,38 +1021,7 @@ fn new_list(
         return E_INVALIDARG;
     }
     tracing::debug!(kind, "command lists: made");
-    let list = Box::new(List {
-        object: if crate::device::newer() {
-            Object::new(&NEWER_LIST_FUNCTIONS)
-        } else {
-            Object::new(&LIST_FUNCTIONS)
-        },
-        kind,
-        put: [0; 5],
-        reserved: [0; 64],
-        graphics_root_headers: [0; 128],
-        compute_root_headers: [0; 128],
-        pipeline_shadow: [0; 8],
-        newer: [0; 256],
-        uploads: Default::default(),
-        host: crate::host::host().and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
-            Err(e) => {
-                tracing::warn!(error = %e, "command lists: no host command list");
-                None
-            }
-        }),
-        state: {
-            let mut state = crate::draw::State::default();
-            state.set_pipeline(pipeline);
-            state
-        },
-        earlier: Vec::new(),
-        gate: Vec::new(),
-        taken: std::sync::atomic::AtomicBool::new(false),
-        worked: std::sync::atomic::AtomicBool::new(false),
-        syncs: std::sync::atomic::AtomicU32::new(0),
-    });
+    let list = boxed(kind, pipeline, thin::on());
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
 
@@ -2900,6 +2941,10 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
+static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
+static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
+
+pub(crate) mod thin;
 
 #[cfg(test)]
 mod wait_tests;
