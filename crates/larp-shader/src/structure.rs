@@ -503,6 +503,46 @@ impl Bools {
         }
         b
     }
+
+    /// `f` simplified assuming `known` holds: agrees with `f` in every lane
+    /// satisfying `known`, using only atoms of `f` (Coudert-Madre `restrict`).
+    fn assume(&mut self, f: Bool, known: Bool) -> Bool {
+        fn go(s: &mut Bools, f: Bool, k: Bool, memo: &mut Map<(Bool, Bool), Bool>) -> Bool {
+            if f == Bool::FALSE || f == Bool::TRUE || k == Bool::TRUE || s.overflow {
+                return f;
+            }
+            if k == Bool::FALSE {
+                return Bool::FALSE;
+            }
+            if f == k {
+                return Bool::TRUE;
+            }
+            if let Some(&r) = memo.get(&(f, k)) {
+                return r;
+            }
+            let (fv, flo, fhi) = s.nodes[f.0 as usize];
+            let (kv, klo, khi) = s.nodes[k.0 as usize];
+            let r = if kv < fv {
+                let kp = s.or(klo, khi);
+                go(s, f, kp, memo)
+            } else if fv < kv {
+                let l = go(s, flo, k, memo);
+                let h = go(s, fhi, k, memo);
+                s.mk(fv, l, h)
+            } else if klo == Bool::FALSE {
+                go(s, fhi, khi, memo)
+            } else if khi == Bool::FALSE {
+                go(s, flo, klo, memo)
+            } else {
+                let l = go(s, flo, klo, memo);
+                let h = go(s, fhi, khi, memo);
+                s.mk(fv, l, h)
+            };
+            memo.insert((f, k), r);
+            r
+        }
+        go(self, f, known, &mut Map::default())
+    }
 }
 
 /// The lane booleans of a [`Bools`] in the opposite variable order, the latest atom at
@@ -593,6 +633,9 @@ pub struct Structured {
     pub reach: Vec<Bool>,
     /// The lane's bit of each lane-mask value, by its low dword's value.
     pub masks: HashMap<Value, Bool>,
+    /// Per (block, low dword), each mask read by a VALU instruction simplified
+    /// against [`Self::reach`] of that block.
+    pub mask_at: HashMap<(usize, Value), Bool>,
     /// Exact Wave64 pairs for checking masks at their uses.
     paired_masks: Map<Key, Bool>,
     /// Wave64 masks: low dword's value by the high dword's.
@@ -635,6 +678,13 @@ impl Structured {
             None => self.masks.get(&low),
         }
         .copied()
+    }
+
+    pub(crate) fn mask_in(&self, block: usize, low: Value) -> Option<Bool> {
+        self.mask_at
+            .get(&(block, low))
+            .or_else(|| self.masks.get(&low))
+            .copied()
     }
 }
 
@@ -1162,11 +1212,35 @@ impl<'a> Lanes<'a> {
             }
             left.insert(site.block, self.b.given(gone, cond[site.block]));
         }
-        if !sites.is_empty() && self.b.overflow {
+        let masks: HashMap<Value, Bool> = self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect();
+        let mut mask_at = HashMap::new();
+        for (n, block) in blocks.iter().enumerate() {
+            for inst in &block.insts {
+                if matches!(inst.fields, Fields::Valu(_)) {
+                    for &(reg, lo) in &inst.reads {
+                        if matches!(reg, Reg::S(_))
+                            && let Some(&m) = masks.get(&lo)
+                        {
+                            mask_at.entry((n, lo)).or_insert_with(|| {
+                                let k = cond[n];
+                                if k == Bool::FALSE {
+                                    Bool::FALSE
+                                } else {
+                                    let g = self.b.given(m, k);
+                                    self.b.assume(g, k)
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if self.b.overflow {
             return Err(TOO_LARGE);
         }
         Ok(Structured {
-            masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
+            masks,
+            mask_at,
             highs: self
                 .masks
                 .keys()
@@ -1750,5 +1824,40 @@ fn check_reducible(p: &Program, order: &[usize], index: &[usize]) -> Result<(), 
             what: "irreducible control flow",
         }),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assume_collapses_reach_conjunction_and_disjunction() {
+        let mut b = Bools::new();
+        let c0 = b.atom(Atom::Uniform(Value(0)), 0);
+        let c1 = b.atom(Atom::Uniform(Value(1)), 1);
+        let vcc = b.atom(Atom::Lane(Value(2)), 2);
+
+        // Nested branch conjunction: exec = c0 & c1, reach = c0 & c1.
+        let exec = b.and(c0, c1);
+        let mask = b.and(exec, vcc);
+        let g = b.given(mask, exec);
+        assert_eq!(b.assume(g, exec), vcc);
+
+        // Diamond reachability disjunction: reach = c0 | c1, exec = c0 | c1.
+        let reach = b.or(c0, c1);
+        let mask2 = b.and(reach, vcc);
+        let g2 = b.given(mask2, reach);
+        assert_eq!(b.assume(g2, reach), vcc);
+
+        // Reversed variable order (vcc ordered above reach variables).
+        let mut r = Bools::new();
+        let rvcc = r.atom(Atom::Lane(Value(2)), 0);
+        let rc0 = r.atom(Atom::Uniform(Value(0)), 1);
+        let rc1 = r.atom(Atom::Uniform(Value(1)), 2);
+        let rreach = r.or(rc0, rc1);
+        let rmask = r.and(rreach, rvcc);
+        let rg = r.given(rmask, rreach);
+        assert_eq!(r.assume(rg, rreach), rvcc);
     }
 }

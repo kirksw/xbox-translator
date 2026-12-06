@@ -176,6 +176,14 @@ const LAYOUT_RESOLVE_SOURCE: u32 = 9;
 const LAYOUT_RESOLVE_DEST: u32 = 10;
 const LAYOUT_SHADING_RATE_SOURCE: u32 = 11;
 const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
+const LAYOUT_DIRECT_UNORDERED_ACCESS: u32 = 20;
+const LAYOUT_DIRECT_SHADER_RESOURCE: u32 = 21;
+const LAYOUT_COMPUTE_COMMON: u32 = 24;
+const LAYOUT_COMPUTE_GENERIC_READ: u32 = 25;
+const LAYOUT_COMPUTE_UNORDERED_ACCESS: u32 = 26;
+const LAYOUT_COMPUTE_SHADER_RESOURCE: u32 = 27;
+const LAYOUT_COMPUTE_COPY_SOURCE: u32 = 28;
+const LAYOUT_COMPUTE_COPY_DEST: u32 = 29;
 const LAYOUT_DISPLAYED: u32 = 31;
 
 /// The sync bits the title's sync mapping gives (`gctx_state_code_to_barrier_sync`
@@ -269,7 +277,7 @@ pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 /// as written for the order between the host queues
 /// (`crate::host::HostList::stated`).
 fn written_layout(layout: u32) -> bool {
-    matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
+    matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23 | 26 | 29)
 }
 
 /// One side of a title texture entry on the host: the layout, access and
@@ -282,15 +290,28 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
     match layout {
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
-        LAYOUT_UNORDERED_ACCESS if depth_unordered => {
+        LAYOUT_COMPUTE_COMMON => (LAYOUT_COMMON, access, sync),
+        LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS if depth_unordered => {
             if access == ACCESS_NO_ACCESS {
                 (LAYOUT_COMMON, access, sync)
             } else {
                 (LAYOUT_COMMON, ACCESS_COMMON, with_copy(sync))
             }
         }
-        LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
-            let layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
+        LAYOUT_COMPUTE_UNORDERED_ACCESS => (LAYOUT_UNORDERED_ACCESS, access, sync),
+        LAYOUT_COMPUTE_COPY_SOURCE => (LAYOUT_COPY_SOURCE, access, sync),
+        LAYOUT_COMPUTE_COPY_DEST => (LAYOUT_COPY_DEST, access, sync),
+        LAYOUT_SHADER_RESOURCE
+        | LAYOUT_DIRECT_SHADER_RESOURCE
+        | LAYOUT_GENERIC_READ
+        | LAYOUT_DIRECT_GENERIC_READ
+        | LAYOUT_COMPUTE_SHADER_RESOURCE
+        | LAYOUT_COMPUTE_GENERIC_READ => {
+            let layout = match layout {
+                LAYOUT_SHADER_RESOURCE | LAYOUT_COMPUTE_SHADER_RESOURCE | LAYOUT_COMPUTE_GENERIC_READ => LAYOUT_GENERIC_READ,
+                LAYOUT_DIRECT_SHADER_RESOURCE => LAYOUT_DIRECT_GENERIC_READ,
+                _ => layout,
+            };
             if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
                 (layout, access | ACCESS_COPY_SOURCE, with_copy(sync))
             } else {
@@ -341,9 +362,9 @@ pub(crate) fn state_layout(state: u32) -> u32 {
 /// compatible with.
 fn holds(layout: u32, access: u32) -> bool {
     match access {
-        ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21),
-        ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22),
-        ACCESS_COPY_DEST => matches!(layout, 0 | 8 | 18 | 23),
+        ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21 | 24 | 25 | 27),
+        ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22 | 24 | 25 | 28),
+        ACCESS_COPY_DEST => matches!(layout, 0 | 8 | 18 | 23 | 24 | 29),
         _ => false,
     }
 }
@@ -421,8 +442,21 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
     if barriers.is_empty() {
         return;
     }
+    record_on(list, &[], barriers);
+}
+
+/// One `Barrier` call of a global copy sync (`SYNC_ALL` -> `SYNC_COPY`
+/// when `!after`, or `SYNC_COPY` -> `SYNC_ALL` when `after`; `ACCESS_COMMON`
+/// -> `ACCESS_COMMON`; D3D12 refuses `[ACCESS_COMMON, ACCESS_COPY_SOURCE]`)
+/// into `list`, a list of the layer's own.
+pub(crate) fn record_copy_sync(list: &ID3D12GraphicsCommandList, after: bool) {
+    let sync = if after { [SYNC_COPY, SYNC_ALL] } else { [SYNC_ALL, SYNC_COPY] };
+    record_on(list, &[Global { sync, access: [ACCESS_COMMON, ACCESS_COMMON] }], &[]);
+}
+
+fn record_on(list: &ID3D12GraphicsCommandList, globals: &[Global], textures: &[Texture]) {
     match list.cast::<ID3D12GraphicsCommandList7>() {
-        Ok(list7) => record(&list7, &[], barriers),
+        Ok(list7) => record(&list7, globals, textures),
         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
     }
 }
@@ -626,9 +660,10 @@ pub(crate) struct Read {
     textures: Vec<Texture>,
     copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
     /// What each of `textures` says of its texture to the list
-    /// (`crate::host::HostList::stated`): its place in `copies`, and
-    /// whether the entry goes to a layout the title writes it in.
-    says: Vec<(usize, bool)>,
+    /// (`crate::host::HostList::stated`): its place in `copies`, the
+    /// title resource pointer, and whether the entry goes to a layout the
+    /// title writes it in.
+    says: Vec<(usize, usize, bool)>,
     /// The entries that take a depth texture with a colour twin into
     /// UNORDERED_ACCESS (true) or out of it: the texture's place in
     /// `copies`, its twin and the entry's subresource range. The twin is
@@ -884,10 +919,11 @@ impl Read {
             // barrier, which orders the twin's writes and reads as the
             // entry orders the depth texture's.
             self.take(Global { sync: r.sync, access: r.access });
+            let unordered = |layout| matches!(layout, LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS);
             let [from, to] = r.layout;
-            if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+            if unordered(to) && !unordered(from) && from != LAYOUT_UNDEFINED {
                 self.twins.push((true, at, twin, r.sub));
-            } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+            } else if unordered(from) && !unordered(to) && to != LAYOUT_UNDEFINED {
                 self.twins.push((false, at, twin, r.sub));
             }
         }
@@ -899,7 +935,7 @@ impl Read {
             sub: r.sub,
             flags: r.flags,
         });
-        self.says.push((at, written_layout(r.layout[1])));
+        self.says.push((at, r.resource as usize, written_layout(r.layout[1])));
     }
 
     fn keep(&mut self, g: Global) {
@@ -913,10 +949,14 @@ impl Read {
             #[cfg(feature = "diagnostics")]
             stats::add(stats::UNKNOWN_VALUES, 1);
             self.keep(FULL);
+        } else if g.sync[0] == SYNC_NONE && g.sync[1] == SYNC_NONE {
+            self.dropped[0] += 1;
         } else if g.sync[0] == SYNC_NONE {
             self.dropped[0] += 1;
+            self.keep(Global { sync: [SYNC_ALL, g.sync[1]], access: [ACCESS_COMMON, g.access[1]] });
         } else if g.sync[1] == SYNC_NONE {
             self.dropped[1] += 1;
+            self.keep(Global { sync: [g.sync[0], SYNC_ALL], access: [g.access[0], ACCESS_COMMON] });
         } else {
             self.keep(g);
         }
@@ -1240,8 +1280,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
-            list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+        for (texture, &(at, resource, says)) in read.textures.iter().zip(&read.says) {
+            list.stated(resource, &read.copies[at], texture.sub, texture.layout[1], says);
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
@@ -1388,14 +1428,14 @@ fn layout_holds(layout: u32) -> u32 {
         // The back buffer handed to the display: the common layout on the
         // host ([`side`]).
         31 => SHADER | 0x400 | 0x800,
-        // The direct queue's COMMON, GENERIC_READ, UNORDERED_ACCESS,
+        // The direct and compute queues' COMMON, GENERIC_READ, UNORDERED_ACCESS,
         // SHADER_RESOURCE, COPY_SOURCE, COPY_DEST.
-        18 => SHADER | 0x400 | 0x800 | 0x8,
-        19 => SHADER | 0x800 | 0x20 | 0x2000,
-        20 => 0x8,
-        21 => SHADER,
-        22 => 0x800,
-        23 => 0x400,
+        18 | 24 => SHADER | 0x400 | 0x800 | 0x8,
+        19 | 25 => SHADER | 0x800 | 0x20 | 0x2000,
+        20 | 26 => 0x8,
+        21 | 27 => SHADER,
+        22 | 28 => 0x800,
+        23 | 29 => 0x400,
         _ => 0,
     }
 }
@@ -1927,4 +1967,56 @@ mod tests {
         }
     }
 }
+}
+
+#[cfg(test)]
+mod water_barrier_tests {
+    use super::*;
+
+    #[test]
+    fn compute_layouts_match_direct_counterparts() {
+        assert!(written_layout(LAYOUT_COMPUTE_UNORDERED_ACCESS));
+        assert!(written_layout(LAYOUT_COMPUTE_COPY_DEST));
+        assert!(!written_layout(LAYOUT_COMPUTE_COMMON));
+        assert!(!written_layout(LAYOUT_COMPUTE_SHADER_RESOURCE));
+
+        assert!(holds(LAYOUT_COMPUTE_COMMON, ACCESS_COPY_SOURCE));
+        assert!(holds(LAYOUT_COMPUTE_COMMON, ACCESS_COPY_DEST));
+        assert!(holds(LAYOUT_COMPUTE_COMMON, ACCESS_SHADER_RESOURCE));
+        assert!(holds(LAYOUT_COMPUTE_GENERIC_READ, ACCESS_COPY_SOURCE));
+        assert!(holds(LAYOUT_COMPUTE_COPY_SOURCE, ACCESS_COPY_SOURCE));
+        assert!(holds(LAYOUT_COMPUTE_COPY_DEST, ACCESS_COPY_DEST));
+        assert!(!holds(LAYOUT_COMPUTE_UNORDERED_ACCESS, ACCESS_COPY_SOURCE));
+
+        assert_eq!(
+            side(LAYOUT_COMPUTE_COMMON, ACCESS_COMMON, SYNC_ALL, false),
+            (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL)
+        );
+        assert_eq!(
+            side(LAYOUT_COMPUTE_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, false),
+            (LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING)
+        );
+        assert_eq!(
+            side(LAYOUT_COMPUTE_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false),
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_COMPUTE_SHADING | SYNC_COPY)
+        );
+    }
+
+    #[test]
+    fn read_take_keeps_single_sided_sync_none_barriers() {
+        let mut r = Read::default();
+        r.take(Global { sync: [SYNC_NONE, SYNC_NONE], access: [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS] });
+        assert!(r.kept.is_empty());
+        assert_eq!(r.dropped, [1, 0]);
+
+        r.take(Global { sync: [SYNC_NONE, SYNC_COMPUTE_SHADING], access: [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS] });
+        assert_eq!(r.kept.len(), 1);
+        assert_eq!(r.kept[0].sync, [SYNC_ALL, SYNC_COMPUTE_SHADING]);
+        assert_eq!(r.kept[0].access, [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS]);
+
+        r.take(Global { sync: [SYNC_COMPUTE_SHADING, SYNC_NONE], access: [ACCESS_UNORDERED_ACCESS, ACCESS_NO_ACCESS] });
+        assert_eq!(r.kept.len(), 2);
+        assert_eq!(r.kept[1].sync, [SYNC_COMPUTE_SHADING, SYNC_ALL]);
+        assert_eq!(r.kept[1].access, [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]);
+    }
 }
