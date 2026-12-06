@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -764,6 +765,137 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
         out,
     )
 }
+/// Phase 3B async submit queue: when `LARP_THIN` is active (and
+/// `LARP_ASYNC_SUBMIT` is not `0`), `ExecuteCommandLists`, `Signal`, and `Wait`
+/// enqueue onto a single ordered `larp-submit` worker thread so the title's
+/// submit thread returns immediately while `larp-thin-*` finishes translating
+/// the tail chunks of each list.
+enum QueuedOp {
+    Execute {
+        queue: usize,
+        recordings: Vec<Arc<crate::list::thin::Recording>>,
+        title_lists: Vec<usize>,
+    },
+    Signal {
+        queue: usize,
+        fence: usize,
+        value: u64,
+    },
+    Wait {
+        queue: usize,
+        fence: usize,
+        value: u64,
+    },
+}
+
+struct SubmitLine {
+    ops: VecDeque<QueuedOp>,
+    busy: bool,
+}
+
+static SUBMIT_LINE: Mutex<SubmitLine> = Mutex::new(SubmitLine {
+    ops: VecDeque::new(),
+    busy: false,
+});
+static SUBMIT_WAKE: Condvar = Condvar::new();
+static SUBMIT_DRAINED: Condvar = Condvar::new();
+static SUBMIT_LINE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Whether Phase 3B async submission is enabled (default ON when `LARP_THIN`
+/// is active; set `LARP_ASYNC_SUBMIT=0` to wait synchronously in `execute`).
+fn async_submit_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if !crate::list::thin::on() {
+            return false;
+        }
+        let wanted = crate::perf_flags::parse_bool(
+            std::env::var("LARP_ASYNC_SUBMIT").ok().as_deref(),
+            true,
+        );
+        if !wanted {
+            return false;
+        }
+        match std::thread::Builder::new()
+            .name("larp-submit".into())
+            .spawn(submit_worker)
+        {
+            Ok(_) => {
+                SUBMIT_LINE_ACTIVE.store(true, Ordering::Release);
+                tracing::info!("queues: async submit worker started (LARP_ASYNC_SUBMIT=1)");
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "queues: failed to spawn larp-submit; using synchronous submit");
+                false
+            }
+        }
+    })
+}
+
+fn submit_worker() {
+    crate::host::frame_thread();
+    loop {
+        let op = {
+            let mut line = lock(&SUBMIT_LINE);
+            loop {
+                if let Some(op) = line.ops.pop_front() {
+                    line.busy = true;
+                    break op;
+                }
+                line = SUBMIT_WAKE.wait(line).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match op {
+            QueuedOp::Execute {
+                queue,
+                recordings,
+                title_lists,
+            } => {
+                let backs = crate::list::thin::wait_recordings(&recordings);
+                let title_ptrs: Vec<This> = title_lists.into_iter().map(|p| p as This).collect();
+                execute_now(queue as This, &backs, &title_ptrs);
+                drop(recordings);
+            }
+            QueuedOp::Signal { queue, fence, value } => {
+                signal_now(queue as This, fence as This, value);
+            }
+            QueuedOp::Wait { queue, fence, value } => {
+                wait_now(queue as This, fence as This, value);
+            }
+        }));
+        {
+            let mut line = lock(&SUBMIT_LINE);
+            line.busy = false;
+            if line.ops.is_empty() {
+                SUBMIT_DRAINED.notify_all();
+            }
+        }
+        if ran.is_err() {
+            crate::host::fail(format_args!("larp-submit worker panicked"));
+        }
+    }
+}
+
+fn push_submit_op(op: QueuedOp) {
+    let mut line = lock(&SUBMIT_LINE);
+    line.ops.push_back(op);
+    SUBMIT_WAKE.notify_one();
+}
+
+/// Blocks until every queued async `Execute` / `Signal` / `Wait` has been
+/// processed by `larp-submit`. No-op when async submit is inactive.
+pub(crate) fn drain_submit_line() {
+    if !SUBMIT_LINE_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let _zone = larp_tracy::zone!("queue: drain async submit line");
+    let mut line = lock(&SUBMIT_LINE);
+    while !line.ops.is_empty() || line.busy {
+        line = SUBMIT_DRAINED.wait(line).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 /// The title's release of a queue reference. The last one frees the queue,
 /// which may still be in [`WAITING`]; whoever reads a queue through that
 /// list holds [`RELEASING`] (a pass of [`release_held`], from its copy of
@@ -775,6 +907,9 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     let mut held_releasing = false;
     let count = object::release_boxed_held::<Queue, _>(this, || {
+        // Drain any async-submitted ops referencing this queue before acquiring
+        // `RELEASING` (the submit worker itself acquires `RELEASING`).
+        drain_submit_line();
         let one = releasing(Releaser::Queue);
         held_releasing = true;
         let mut waiting = lock(&WAITING);
@@ -800,69 +935,84 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         return;
     }
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
-    if let Some(host) = crate::host::host() {
-        // SAFETY: the title passes `count` lists.
-        let title_lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
-        let (_thin_recordings, thin_backs);
-        let lists = if crate::list::thin::on() {
-            let (recs, backs) = crate::list::thin::finish_submitted(title_lists);
-            _thin_recordings = recs;
-            thin_backs = backs;
-            thin_backs.as_slice()
-        } else {
-            _thin_recordings = Vec::new();
-            title_lists
-        };
-        larp_tracy::title_thread_name("title: submits");
-        let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
-        #[cfg(feature = "diagnostics")]
-        crate::passes::submitted(
-            this as usize,
-            if this.is_null() { u32::MAX } else { queue(this).kind },
-            lists.iter().flat_map(|&l| crate::list::host_parts(l)),
-        );
-        if !this.is_null() {
-            submit_cut(this, lists, title_lists);
-            return;
+    if crate::host::host().is_none() {
+        let _ = this;
+        static ONCE: AtomicBool = AtomicBool::new(false);
+        if !ONCE.swap(true, Ordering::Relaxed) {
+            tracing::warn!(count, "queues: command lists submitted with no host device to run them");
         }
-        let kept = hold(this, || {
-            let (taken, order) = crate::list::detach(lists);
-            Held::Run(taken, order, [0; 2])
-        });
-        // Diagnostics: the order submissions are made in, next to the
-        // commands of the frame's `ops` file (which are in recording order).
-        #[cfg(feature = "diagnostics")]
-        crate::capture::op(this as usize, || {
-            let kind = (!this.is_null()).then(|| queue(this).kind);
-            // The lists as the frame's other lines name them (their host sides).
-            let named: Vec<String> = lists
-                .iter()
-                .map(|&l| match crate::list::host_list(l) {
-                    Some(h) => format!("{:#x}", std::ptr::from_ref(h) as usize),
-                    None => format!("title {l:?}"),
-                })
-                .collect();
-            format!("SUBMIT queue kind {kind:?} held {kept} lists {named:?}")
-        });
-        if kept {
-            return;
-        }
-        let host_lists: Vec<_> = lists
-            .iter()
-            .flat_map(|&l| crate::list::host_lists_of(l))
-            .collect();
-        host.execute(&host_lists);
-        crate::list::tables_done(lists);
-        // What the lists wrote at the bottom of the pipe may be a fence
-        // another queue waits for.
-        release_held(false, Releaser::Queue);
         return;
     }
-    let _ = this;
-    static ONCE: AtomicBool = AtomicBool::new(false);
-    if !ONCE.swap(true, Ordering::Relaxed) {
-        tracing::warn!(count, "queues: command lists submitted with no host device to run them");
+    // SAFETY: the title passes `count` lists.
+    let title_lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+    if async_submit_on() {
+        let recordings = crate::list::thin::enqueue_submitted(title_lists);
+        let title_ptrs = title_lists.iter().map(|&p| p as usize).collect();
+        push_submit_op(QueuedOp::Execute {
+            queue: this as usize,
+            recordings,
+            title_lists: title_ptrs,
+        });
+        return;
     }
+    let (_thin_recordings, thin_backs);
+    let lists = if crate::list::thin::on() {
+        let (recs, backs) = crate::list::thin::finish_submitted(title_lists);
+        _thin_recordings = recs;
+        thin_backs = backs;
+        thin_backs.as_slice()
+    } else {
+        _thin_recordings = Vec::new();
+        title_lists
+    };
+    execute_now(this, lists, title_lists);
+}
+
+fn execute_now(this: This, lists: &[This], title_lists: &[This]) {
+    let Some(host) = crate::host::host() else { return };
+    larp_tracy::title_thread_name("title: submits");
+    let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+    #[cfg(feature = "diagnostics")]
+    crate::passes::submitted(
+        this as usize,
+        if this.is_null() { u32::MAX } else { queue(this).kind },
+        lists.iter().flat_map(|&l| crate::list::host_parts(l)),
+    );
+    if !this.is_null() {
+        submit_cut(this, lists, title_lists);
+        return;
+    }
+    let kept = hold(this, || {
+        let (taken, order) = crate::list::detach(lists);
+        Held::Run(taken, order, [0; 2])
+    });
+    // Diagnostics: the order submissions are made in, next to the
+    // commands of the frame's `ops` file (which are in recording order).
+    #[cfg(feature = "diagnostics")]
+    crate::capture::op(this as usize, || {
+        let kind = (!this.is_null()).then(|| queue(this).kind);
+        // The lists as the frame's other lines name them (their host sides).
+        let named: Vec<String> = lists
+            .iter()
+            .map(|&l| match crate::list::host_list(l) {
+                Some(h) => format!("{:#x}", std::ptr::from_ref(h) as usize),
+                None => format!("title {l:?}"),
+            })
+            .collect();
+        format!("SUBMIT queue kind {kind:?} held {kept} lists {named:?}")
+    });
+    if kept {
+        return;
+    }
+    let host_lists: Vec<_> = lists
+        .iter()
+        .flat_map(|&l| crate::list::host_lists_of(l))
+        .collect();
+    host.execute(&host_lists);
+    crate::list::tables_done(lists);
+    // What the lists wrote at the bottom of the pipe may be a fence
+    // another queue waits for.
+    release_held(false, Releaser::Queue);
 }
 
 /// A present's plane as the title fills it (`frame_submit_thread_main`,
@@ -906,6 +1056,18 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
+    if async_submit_on() {
+        push_submit_op(QueuedOp::Signal {
+            queue: this as usize,
+            fence: fence as usize,
+            value,
+        });
+        return S_OK;
+    }
+    signal_now(this, fence, value)
+}
+
+fn signal_now(this: This, fence: This, value: u64) -> HRESULT {
     // A queue that waits signals after what it holds.
     if hold(this, || Held::Signal(fence as usize, value)) {
         return S_OK;
@@ -931,6 +1093,18 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
+    if async_submit_on() {
+        push_submit_op(QueuedOp::Wait {
+            queue: this as usize,
+            fence: fence as usize,
+            value,
+        });
+        return S_OK;
+    }
+    wait_now(this, fence, value)
+}
+
+fn wait_now(this: This, fence: This, value: u64) -> HRESULT {
     if !this.is_null() {
         let now = crate::fence::value(fence);
         // Whether the title uses this at all (the first calls).
@@ -1137,6 +1311,9 @@ extern "system" fn present(
     // run's log shows when it happens: "a wait for a memory value was not
     // met at a present" (each wait passed so, the first 16) and "a queue
     // still held a submission at a present" (once).
+    // Drain any async-submitted `Execute` / `Signal` / `Wait` ops before
+    // releasing held queues and presenting this frame.
+    drain_submit_line();
     release_held_at_present(this, crate::host::late());
     {
         static PREV_DRAWN: AtomicU64 = AtomicU64::new(0);

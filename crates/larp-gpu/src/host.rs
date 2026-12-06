@@ -5905,6 +5905,7 @@ pub(crate) fn settle_now(why: usize) {
 
 /// [`settle_now`] for a fence the title blocks on.
 pub(crate) fn settle_for_fence() {
+    crate::queue::drain_submit_line();
     settle_now(WHY_FENCE);
 }
 

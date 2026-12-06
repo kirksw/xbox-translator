@@ -23,11 +23,12 @@ const CHUNK: usize = 1024;
 /// Words needed to store one snapshotted [`RtvRecord`].
 const RECORD_WORDS: usize = size_of::<RtvRecord>().div_ceil(8);
 
-/// Whether thin command lists were requested via `LARP_THIN=1`.
+/// Whether thin command lists are enabled (`LARP_THIN`, default ON; set
+/// `LARP_THIN=0` to fall back to direct title-thread recording).
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        crate::perf_flags::parse_bool(std::env::var("LARP_THIN").ok().as_deref(), false)
+        crate::perf_flags::parse_bool(std::env::var("LARP_THIN").ok().as_deref(), true)
     })
 }
 
@@ -410,12 +411,10 @@ fn start() -> bool {
     true
 }
 
-/// Closes any unclosed thin lists in `lists`, marks them submitted, waits for
-/// their translation to finish, and returns `(recordings, back_lists)`.
-///
-/// Callers must keep `recordings` alive until the returned `back_lists` have
-/// been detached or executed.
-pub(crate) fn finish_submitted(lists: &[This]) -> (Vec<Arc<Recording>>, Vec<This>) {
+/// Closes any unclosed thin lists in `lists`, marks them submitted, and
+/// returns their [`Recording`] handles without waiting for translation to
+/// finish (for the Phase 3B async submit thread).
+pub(crate) fn enqueue_submitted(lists: &[This]) -> Vec<Arc<Recording>> {
     let mut recordings = Vec::with_capacity(lists.len());
     for &l in lists {
         if l.is_null() {
@@ -429,15 +428,32 @@ pub(crate) fn finish_submitted(lists: &[This]) -> (Vec<Arc<Recording>>, Vec<This
             recordings.push(rec);
         }
     }
+    recordings
+}
+
+/// Waits for all `recordings` to finish translating and returns their non-null
+/// backing `List` pointers.
+pub(crate) fn wait_recordings(recordings: &[Arc<Recording>]) -> Vec<This> {
     let _zone = larp_tracy::zone!("thin: wait for list translation");
     let mut backs = Vec::with_capacity(recordings.len());
-    for rec in &recordings {
+    for rec in recordings {
         rec.wait();
         let back = rec.back();
         if !back.is_null() {
             backs.push(back);
         }
     }
+    backs
+}
+
+/// Closes any unclosed thin lists in `lists`, marks them submitted, waits for
+/// their translation to finish, and returns `(recordings, back_lists)`.
+///
+/// Callers must keep `recordings` alive until the returned `back_lists` have
+/// been detached or executed.
+pub(crate) fn finish_submitted(lists: &[This]) -> (Vec<Arc<Recording>>, Vec<This>) {
+    let recordings = enqueue_submitted(lists);
+    let backs = wait_recordings(&recordings);
     (recordings, backs)
 }
 
