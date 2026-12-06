@@ -919,6 +919,12 @@ pub(crate) fn save_lists_soon() {
     blobs::save_soon();
 }
 
+/// Tracks consecutive steady-world frames (`>= 500` draws) for P11 async
+/// non-lasting graphics PSO compilation.
+pub(crate) fn note_present(frame_draws: u64) {
+    make::note_present(frame_draws);
+}
+
 /// The pipelines' part of the report when the host device is removed
 /// (`blobs::removal_note`).
 pub(crate) fn removal_note() -> String {

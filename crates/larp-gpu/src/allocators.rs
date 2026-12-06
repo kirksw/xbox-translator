@@ -22,7 +22,7 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -104,15 +104,69 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
 
-/// Resets an allocator no lease and no thread holds and keeps it for reuse.
-/// (Nothing else can reach it: no thread takes it, no list is on it.)
-fn free(pooled: Arc<Pooled>) {
+/// Allocators with no lease and no thread holding them, waiting for
+/// `allocator.Reset()` on the background reset thread (or on demand in
+/// [`take`]), by kind.
+static NEEDS_RESET: (Mutex<[Vec<Arc<Pooled>>; 2]>, Condvar) =
+    (Mutex::new([Vec::new(), Vec::new()]), Condvar::new());
+
+fn reset_allocator(pooled: &Pooled) {
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
+}
+
+fn reset_worker() {
+    loop {
+        let pooled = {
+            let mut queue = NEEDS_RESET.0.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(p) = queue[DIRECT].pop().or_else(|| queue[COPY].pop()) {
+                    break p;
+                }
+                queue = NEEDS_RESET.1.wait(queue).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        reset_allocator(&pooled);
+        let kind = pooled.kind;
+        FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    }
+}
+
+fn ensure_reset_thread() {
+    static THREAD: std::sync::Once = std::sync::Once::new();
+    THREAD.call_once(|| {
+        // Intentionally runs at default THREAD_PRIORITY_NORMAL (never
+        // BELOW_NORMAL) to avoid WDDM priority inversion inside
+        // ID3D12CommandAllocator::Reset.
+        if let Err(e) = std::thread::Builder::new()
+            .name("larp-alloc-reset".into())
+            .spawn(reset_worker)
+        {
+            tracing::warn!(error = %e, "command allocators: no thread to reset allocators");
+        }
+    });
+}
+
+/// Resets an allocator no lease and no thread holds and keeps it for reuse.
+/// (Nothing else can reach it: no thread takes it, no list is on it.)
+fn free(pooled: Arc<Pooled>) {
+    if crate::perf_flags::opt_async_reset() {
+        ensure_reset_thread();
+        let kind = pooled.kind;
+        let mut queue = NEEDS_RESET.0.lock().unwrap_or_else(|e| e.into_inner());
+        let was_empty = queue[0].is_empty() && queue[1].is_empty();
+        queue[kind].push(pooled);
+        drop(queue);
+        if was_empty {
+            NEEDS_RESET.1.notify_one();
+        }
+        return;
+    }
+    reset_allocator(&pooled);
     let kind = pooled.kind;
     FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
 }
@@ -204,7 +258,17 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 /// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
 /// or by one list alone.
 fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
-    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+    let from_free = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+    let kept = match from_free {
+        Some(p) => Some(p),
+        None => {
+            let pending = NEEDS_RESET.0.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+            if let Some(ref p) = pending {
+                reset_allocator(p);
+            }
+            pending
+        }
+    };
     let pooled = match kept {
         Some(p) => p,
         None => {

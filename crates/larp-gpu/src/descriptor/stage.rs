@@ -1125,6 +1125,58 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
     }
 }
 
+/// What [`quick_keeping`] worked out of a record for a [`take_quicked`]
+/// of the same record after it (in the scope of the same [`Live`] guard):
+/// its carried slot as the words decide it (the owner is asked again), and
+/// the carried table entry as its words decide it, if that was looked at
+/// (`None`: not yet; each is hashed once for both).
+pub(crate) struct Quicked {
+    hashed: Option<Option<Carried>>,
+    entry: Option<Option<(u32, u32)>>,
+}
+
+/// [`quick`], keeping what a [`take_quicked`] of `r` can use.
+pub(crate) fn quick_keeping(r: &Record) -> (Option<Quick>, Quicked) {
+    if r.generation >> KIND_SHIFT != PLACED {
+        return (quick(r), Quicked { hashed: None, entry: None });
+    }
+    let hashed = carried_hashed(r);
+    if let Some(c) = &hashed
+        && owner_holds(c)
+    {
+        return (
+            Some(Quick { index: c.index, texture: false, carried: true }),
+            Quicked { hashed: Some(hashed), entry: None },
+        );
+    }
+    let entry = carried_entry(r);
+    let quick = entry.and_then(|(i, generation)| {
+        let key = PLACED_TABLE.made(i)?.key.load(Acquire);
+        let flags = (key >> 32) as u32;
+        answers(key, generation).then_some(Quick { index: key as u32, texture: flags & TEXTURE != 0, carried: false })
+    });
+    (quick, Quicked { hashed: Some(hashed), entry: Some(entry) })
+}
+
+/// [`take`] of `r` after [`quick_keeping`] of it gave `q`: the carried
+/// slot's words not checked again (its owner is), nor the carried entry's
+/// where the look checked them; the rest as [`take`].
+pub(crate) fn take_quicked(r: &Record, live: &Live, q: Quicked) -> Got {
+    match (r.generation >> KIND_SHIFT, q.hashed) {
+        (PLACED, Some(hashed)) => {
+            debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
+            if let Some(c) = hashed.filter(owner_holds)
+                && let Some(taken) = take_carried(&c)
+            {
+                return Got::Staged(taken);
+            }
+            let entry = q.entry.unwrap_or_else(|| carried_entry(r));
+            take_entry_of(r, true, entry)
+        }
+        _ => take(r, live),
+    }
+}
+
 /// A slot carried in a record ([`carry`]).
 struct Carried {
     index: u32,
@@ -1191,6 +1243,17 @@ pub(crate) fn carried_bytes(r: &Record) -> Option<(u64, u32)> {
 
 /// The slot record `r` carries, if it carries one whose set has it still.
 fn carried(r: &Record) -> Option<Carried> {
+    carried_hashed(r).filter(owner_holds)
+}
+
+/// Whether the slot carried in `c` is still its set's ([`carried`]'s last
+/// check, which depends on the time asked).
+fn owner_holds(c: &Carried) -> bool {
+    heap().and_then(|heap| heap.owner.get(c.slot as usize)).is_some_and(|o| o.load(Acquire) == c.serial)
+}
+
+/// [`carried`] up to its owner check: the record's words alone decide it.
+fn carried_hashed(r: &Record) -> Option<Carried> {
     let [slot, lo, hi, position, check] = r.carried;
     if check == 0 || position == ENTRY || position == BYTES {
         return None;
@@ -1205,7 +1268,7 @@ fn carried(r: &Record) -> Option<Carried> {
     if carried_words(r, &c)[4] != check || c.serial == 0 {
         return None;
     }
-    (heap.owner.get(slot as usize)?.load(Acquire) == c.serial).then_some(c)
+    Some(c)
 }
 
 /// Diagnostics: whether heap slot `index` is a slot of the sets' whose set
@@ -1525,7 +1588,13 @@ fn take_kept(i: u32, generation: u32) -> Got {
 /// does a table entry's; by the record's words ([`take_placed`]) if it
 /// carries no entry or one that ended.
 fn take_entry(r: &Record, make: bool) -> Got {
-    let Some((i, generation)) = carried_entry(r) else {
+    take_entry_of(r, make, carried_entry(r))
+}
+
+/// [`take_entry`] with the entry `r` carries already found from its words
+/// (`carried_entry`; validated there).
+fn take_entry_of(r: &Record, make: bool, entry: Option<(u32, u32)>) -> Got {
+    let Some((i, generation)) = entry else {
         return take_placed(r.i, r.generation, make);
     };
     let Some(e) = PLACED_TABLE.made(i) else {
@@ -1974,7 +2043,11 @@ impl Mine {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let Some((resource, shift)) = super::host::make(&view, cpu(heap, slot)) else {
+        // With the switch on, the host copy the making found is the one
+        // the slot shows: kept for `resolved` below, not found again.
+        let fast = crate::perf_flags::opt_fast_views();
+        let mut made_on: super::host::MadeOn = None;
+        let Some((resource, shift)) = super::host::make_with_copy(&view, cpu(heap, slot), fast.then_some(&mut made_on)) else {
             self.slots.push(slot);
             count(N::Refused + refused_kind(&view));
             return Err(Got::Refused(view));
@@ -1990,9 +2063,18 @@ impl Mine {
             drawstat::add(drawstat::FINDS + drawstat::FIND_KINDS - 1, 1);
         }
         // As for a kept view ([`make_kept`]).
-        let resolved = super::host::buffer_copy_by(&view)
-            .filter(|(_, (at, len))| *at >= range.0 && at.saturating_add((*len).max(1)) <= range.1)
-            .map(|((copy, at, len), _)| (copy.shared(), at, len));
+        let by_make = if fast {
+            made_on.and_then(|(shadow, extent)| super::host::copy_made_on(&view, shadow, extent))
+        } else {
+            None
+        };
+        // Kept where the range the copy was found by lies in `range`.
+        let resolved = match by_make {
+            Some(answer) => answer,
+            None => super::host::buffer_copy_by(&view).map(|((copy, at, len), by)| ((copy.shared(), at, len), by)),
+        }
+        .filter(|(_, (at, len))| *at >= range.0 && at.saturating_add((*len).max(1)) <= range.1)
+        .map(|(copy, _)| copy);
         let framed = Framed {
             view,
             slot,

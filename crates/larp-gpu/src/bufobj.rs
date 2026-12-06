@@ -209,6 +209,11 @@ impl Object {
         self.open.load(Relaxed) > 0
     }
 
+    /// Monotonic count of write-lock open/close events on this object.
+    pub(crate) fn events(&self) -> u64 {
+        self.events.load(Relaxed)
+    }
+
     /// It leaves the class for `why` (the first reason only): counted, said
     /// once per reason and creation chain, and the staged views over it are
     /// made again at their next use (`crate::descriptor::stage`), whose

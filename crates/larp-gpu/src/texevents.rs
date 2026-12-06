@@ -829,7 +829,7 @@ enum Bytes {
     Reading,
     /// In upload memory (the buffer and the offset in it; none: they could
     /// not be detiled, no copy), with the bytes counted against [`BOUND`].
-    Read(Option<(ID3D12Resource, u64)>, u64),
+    Read(Option<(UploadBuffer, u64)>, u64),
     /// Their memory was released first: no copy, only the move to the
     /// shader-read state.
     Dropped,
@@ -981,9 +981,75 @@ fn send_late(late: &Arc<Late>) {
     }
 }
 
-struct Arena {
+/// Maximum number of 32 MiB upload arenas kept in the reuse pool (192 MiB).
+const ARENA_POOL_MAX: usize = 6;
+
+struct PooledArena {
     buffer: ID3D12Resource,
     data: *mut u8,
+}
+// SAFETY: D3D12 objects are free-threaded; pooled arenas have no live CPU
+// writers or in-flight GPU readers (returned only when the last
+// `Arc<ArenaBuffer>` drops after GPU retirement).
+unsafe impl Send for PooledArena {}
+
+static ARENA_POOL: Mutex<Vec<PooledArena>> = Mutex::new(Vec::new());
+
+/// Backing 32 MiB upload arena shared by `Queue::arena` and all live cuts from
+/// it. When the last `Arc<ArenaBuffer>` drops (after every CPU writer, queued
+/// upload, and retired GPU submission referencing it has completed), the
+/// buffer is returned to [`ARENA_POOL`] for reuse when `opt_tex_pool()` is on.
+pub(crate) struct ArenaBuffer {
+    buffer: Option<ID3D12Resource>,
+    data: *mut u8,
+}
+// SAFETY: D3D12 objects are free-threaded; each cut writes only to its own
+// disjoint sub-slice of `data`.
+unsafe impl Send for ArenaBuffer {}
+unsafe impl Sync for ArenaBuffer {}
+
+impl Drop for ArenaBuffer {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.buffer.take() {
+            let mut pool = ARENA_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if crate::perf_flags::opt_tex_pool() && pool.len() < ARENA_POOL_MAX {
+                pool.push(PooledArena { buffer, data: self.data });
+            } else {
+                let drained = if !crate::perf_flags::opt_tex_pool() {
+                    std::mem::take(&mut *pool)
+                } else {
+                    Vec::new()
+                };
+                drop(pool);
+                drop(drained);
+                drop(buffer);
+            }
+        }
+    }
+}
+
+/// Upload buffer backing a cut: either a dedicated buffer (`> OWN_UPLOAD`) or
+/// a ref-counted slice of a pooled 32 MiB [`ArenaBuffer`].
+#[derive(Clone)]
+pub(crate) enum UploadBuffer {
+    Own(ID3D12Resource),
+    Arena(Arc<ArenaBuffer>),
+}
+
+impl UploadBuffer {
+    pub(crate) fn resource(&self) -> &ID3D12Resource {
+        match self {
+            UploadBuffer::Own(buffer) => buffer,
+            UploadBuffer::Arena(arena) => arena.buffer.as_ref().expect("live ArenaBuffer"),
+        }
+    }
+}
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for UploadBuffer {}
+unsafe impl Sync for UploadBuffer {}
+
+struct Arena {
+    buffer: Arc<ArenaBuffer>,
     used: u64,
 }
 
@@ -1021,21 +1087,36 @@ enum Made {
 
 /// A cut of upload memory: the buffer, the offset in it, where the CPU
 /// writes the bytes.
-type Cut = (ID3D12Resource, u64, *mut u8);
+type Cut = (UploadBuffer, u64, *mut u8);
 
 /// The upload memory `want` asks for. Called with no lock held: a creation
 /// is a driver call.
 fn make_upload(want: Want) -> Option<Made> {
-    let host = crate::host::host()?;
     Some(match want {
         Want::Own(len) => {
+            let host = crate::host::host()?;
             let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, len)?;
             Made::Own(buffer, data)
         }
         Want::Arena => {
+            if crate::perf_flags::opt_tex_pool() {
+                if let Some(reused) = ARENA_POOL.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+                    return Some(Made::Arena(Arena {
+                        buffer: Arc::new(ArenaBuffer { buffer: Some(reused.buffer), data: reused.data }),
+                        used: 0,
+                    }));
+                }
+            } else {
+                let drained = std::mem::take(&mut *ARENA_POOL.lock().unwrap_or_else(|e| e.into_inner()));
+                drop(drained);
+            }
+            let host = crate::host::host()?;
             let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
             crate::host::name(&buffer, || "texture events' upload memory".into());
-            Made::Arena(Arena { buffer, data, used: 0 })
+            Made::Arena(Arena {
+                buffer: Arc::new(ArenaBuffer { buffer: Some(buffer), data }),
+                used: 0,
+            })
         }
     })
 }
@@ -1050,7 +1131,7 @@ impl Queue {
     fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
         if len > OWN_UPLOAD {
             return match made {
-                Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data), None)),
+                Some(Made::Own(buffer, data)) => Ok(((UploadBuffer::Own(buffer), 0, data), None)),
                 _ => Err(Want::Own(len)),
             };
         }
@@ -1067,7 +1148,7 @@ impl Queue {
         let at = a.used;
         a.used += len;
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
-        Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
+        Ok(((UploadBuffer::Arena(a.buffer.clone()), at, unsafe { a.buffer.data.add(at as usize) }), spare))
     }
 }
 
@@ -2282,6 +2363,14 @@ pub(crate) fn linger_over(handle: u64) -> bool {
     })
 }
 
+/// Whether the registry has the slot at `handle` in neither of its maps:
+/// it shows no texture of the registry (`by_handle`) and lingers
+/// on none (`lingering`). Asked under the slot's stripe before its
+/// `FLAG_EVENT_SHOWN` is cleared (`crate::descriptor::host`).
+pub(crate) fn absent(handle: u64) -> bool {
+    with_registry(|r| !r.by_handle.contains_key(&handle) && !r.lingering.contains_key(&handle))
+}
+
 /// A making of the slot at `handle` off a bind found its record as the slot
 /// was made (`crate::descriptor::host` `HostHeap::mirror`): the title wrote
 /// back the view the slot shows, and a hold of the slot for another record
@@ -2597,7 +2686,7 @@ pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the
 /// buffer, the offset in it, where the CPU writes them (`crate::mips`).
-pub(crate) fn upload_memory(len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+pub(crate) fn upload_memory(len: u64) -> Option<(UploadBuffer, u64, *mut u8)> {
     upload_then(len, |_| true, |_, cut| cut)
 }
 
@@ -2727,7 +2816,7 @@ pub(crate) struct ObjectUpload {
     pub(crate) host: Arc<crate::resource::HostTexture>,
     /// The upload memory, and per subresource the footprint of its bytes
     /// in it.
-    pub(crate) buffer: ID3D12Resource,
+    pub(crate) buffer: UploadBuffer,
     pub(crate) copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
 }
 // SAFETY: D3D12 resources are free-threaded.
@@ -3572,7 +3661,7 @@ pub(crate) struct Upload {
     pub(crate) hosted: Arc<Hosted>,
     /// The upload memory and the offset of its bytes, with the shape that
     /// lays them out; none: no copy.
-    from: Option<(ID3D12Resource, u64, Arc<Shape>)>,
+    from: Option<(UploadBuffer, u64, Arc<Shape>)>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Upload {}
@@ -3580,7 +3669,7 @@ unsafe impl Send for Upload {}
 impl Upload {
     /// The upload memory it copies from, to hold until its submission
     /// finished.
-    pub(crate) fn buffer(&self) -> Option<ID3D12Resource> {
+    pub(crate) fn buffer(&self) -> Option<UploadBuffer> {
         self.from.as_ref().map(|(buffer, _, _)| buffer.clone())
     }
 
@@ -3599,7 +3688,7 @@ impl Upload {
                 (sub, footprint)
             })
             .collect();
-        Some((buffer, copies))
+        Some((buffer.resource(), copies))
     }
 }
 

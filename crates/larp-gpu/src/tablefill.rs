@@ -162,6 +162,73 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     Some(count)
 }
 
+/// The bytes of a transient layout that decide its entries, read once as
+/// the title's fill reads them ([`entries`]): its header (the bytes from
+/// +8 to +16: the slot count, a little-endian `u16` at +8, and the run
+/// lengths, bytes at +11, +13 and +15) into `header`, then the words of
+/// the runs (+24 on, as many as the run lengths add up to, unfiltered)
+/// into `words`, bytewise: a layout is title data with no alignment.
+/// [`entries_of_image`] gives the entries from these same bytes.
+pub(crate) fn transient_image(layout: u64, header: &mut [u8; 8], words: &mut Vec<u8>) {
+    // SAFETY: a layout the title's fill names, title data that lives as
+    // long as the program; the header first, then as many words as it says.
+    unsafe {
+        std::ptr::copy_nonoverlapping((layout + 8) as *const u8, header.as_mut_ptr(), 8);
+        let n = usize::from(header[3]) + usize::from(header[5]) + usize::from(header[7]);
+        words.clear();
+        words.reserve(n * 4);
+        std::ptr::copy_nonoverlapping((layout + 24) as *const u8, words.as_mut_ptr(), n * 4);
+        words.set_len(n * 4);
+    }
+}
+
+/// Whether transient layout `layout` reads now as the image
+/// [`transient_image`] took of it before (`header`, `words`): the header's
+/// meaningful bytes (the slot count at +8..+10, the run lengths at +11,
+/// +13 and +15; not the bytes between) compared first, then the words of
+/// the runs in place, with nothing copied.
+pub(crate) fn transient_same(layout: u64, header: &[u8; 8], words: &[u8]) -> bool {
+    // SAFETY: as in [`transient_image`]: the header, then as many words as
+    // it says.
+    unsafe {
+        let now = ((layout + 8) as *const [u8; 8]).read_unaligned();
+        if now[0..2] != header[0..2] || now[3] != header[3] || now[5] != header[5] || now[7] != header[7] {
+            return false;
+        }
+        let n = usize::from(now[3]) + usize::from(now[5]) + usize::from(now[7]);
+        n * 4 == words.len() && std::slice::from_raw_parts((layout + 24) as *const u8, n * 4) == words
+    }
+}
+
+/// [`entries`] of a transient layout from the bytes [`transient_image`]
+/// read of it.
+pub(crate) fn entries_of_image(header: &[u8; 8], words: &[u8], out: &mut Vec<u32>) -> u32 {
+    let count = u32::from(u16::from_le_bytes([header[0], header[1]]));
+    let runs = [(SRV, u32::from(header[3])), (UAV, u32::from(header[5])), (CBV, u32::from(header[7]))];
+    out.reserve(words.len() / 4);
+    let mut at = words.chunks_exact(4);
+    for (class, n) in runs {
+        for _ in 0..n {
+            let Some(w) = at.next() else { return count };
+            let word = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+            let k = word >> 16 & 0x3FF;
+            if k >= count {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(
+                        k,
+                        count,
+                        "descriptor tables: a layout names an entry past the table's size; left out (said once)"
+                    )
+                });
+                continue;
+            }
+            out.push(k | class << CLASS_SHIFT);
+        }
+    }
+    count
+}
+
 /// The front end's place of the title's array of persistent table objects
 /// ([`persistent_tables`]): the array's address, its count, the address of
 /// the byte that says they are made, and in an object the offsets of the
@@ -485,4 +552,63 @@ pub(crate) fn report(frames: f64) {
         "descriptor tables from the title's fills (LARP_CARD_TIMES), per frame over {frames:.0} frames: {}",
         text(&since(&SEEN, frames))
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`entries_of_image`] of what [`transient_image`] read gives what
+    /// [`entries`] gives for the same transient layout, unaligned, with an
+    /// entry past the count left out.
+    #[test]
+    fn image_entries_match_reader() {
+        // A layout at an odd address: count 6, runs 2 SRV, 1 UAV, 2 CBV,
+        // and bytes +10/+12/+14 set (a transient fill reads none of them).
+        let mut bytes = vec![0u8; 1 + 24 + 5 * 4];
+        let layout = bytes.as_mut_ptr() as u64 + 1;
+        let at = |o: usize| 1 + o;
+        bytes[at(8)..at(10)].copy_from_slice(&6u16.to_le_bytes());
+        (bytes[at(10)], bytes[at(11)], bytes[at(12)], bytes[at(13)], bytes[at(14)], bytes[at(15)]) = (7, 2, 7, 1, 7, 2);
+        for (n, k) in [0u32, 3, 9, 5, 1].into_iter().enumerate() {
+            bytes[at(24 + n * 4)..at(28 + n * 4)].copy_from_slice(&(k << 16 | 0xAB).to_le_bytes());
+        }
+        let mut by_reader = Vec::new();
+        let count = entries(Described::Transient(layout), &mut by_reader);
+        let (mut header, mut words) = ([0u8; 8], Vec::new());
+        transient_image(layout, &mut header, &mut words);
+        let mut by_image = Vec::new();
+        assert_eq!(Some(entries_of_image(&header, &words, &mut by_image)), count);
+        assert_eq!(by_image, by_reader);
+        // (The UAV run's one word names 9, past the count: left out.)
+        assert_eq!(by_image, vec![0, 3, 5 | CBV << CLASS_SHIFT, 1 | CBV << CLASS_SHIFT]);
+        assert_eq!(words.len(), 5 * 4);
+    }
+
+    /// [`transient_same`] compares only the header bytes that decide the
+    /// entries, then the run words, in place.
+    #[test]
+    fn same_image_ignores_unused_header_bytes() {
+        let mut bytes = vec![0u8; 1 + 24 + 3 * 4];
+        let layout = bytes.as_mut_ptr() as u64 + 1;
+        let at = |o: usize| 1 + o;
+        bytes[at(8)..at(10)].copy_from_slice(&4u16.to_le_bytes());
+        (bytes[at(11)], bytes[at(13)], bytes[at(15)]) = (1, 1, 1);
+        for n in 0..3 {
+            bytes[at(24 + n * 4)..at(28 + n * 4)].copy_from_slice(&((n as u32) << 16).to_le_bytes());
+        }
+        let (mut header, mut words) = ([0u8; 8], Vec::new());
+        transient_image(layout, &mut header, &mut words);
+        assert!(transient_same(layout, &header, &words));
+        // An unused header byte changes: still the same layout.
+        bytes[at(10)] = 0x5A;
+        assert!(transient_same(bytes.as_ptr() as u64 + 1, &header, &words));
+        // A run word changes: another.
+        bytes[at(28)] ^= 1;
+        assert!(!transient_same(bytes.as_ptr() as u64 + 1, &header, &words));
+        bytes[at(28)] ^= 1;
+        // A run length changes: another.
+        bytes[at(13)] = 0;
+        assert!(!transient_same(bytes.as_ptr() as u64 + 1, &header, &words));
+    }
 }

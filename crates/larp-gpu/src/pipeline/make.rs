@@ -317,6 +317,26 @@ static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 /// Waiting allowed per title frame, over all threads.
 const WAIT_BUDGET: Duration = Duration::from_millis(500);
 
+/// Consecutive presented frames with >= 500 draws (steady 3D world rendering,
+/// past menus, loading screens, and post-settings frame resets).
+static STEADY_WORLD_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// Minimum consecutive steady-world frames before newly-seen non-lasting
+/// graphics PSOs compile asynchronously on background workers.
+const STEADY_WORLD_THRESHOLD: u64 = 120;
+
+/// Called once per present with the number of draws recorded in that frame.
+pub(crate) fn note_present(frame_draws: u64) {
+    if frame_draws >= 500 {
+        let cur = STEADY_WORLD_FRAMES.load(Ordering::Relaxed);
+        if cur < STEADY_WORLD_THRESHOLD {
+            STEADY_WORLD_FRAMES.store(cur + 1, Ordering::Relaxed);
+        }
+    } else if STEADY_WORLD_FRAMES.load(Ordering::Relaxed) != 0 {
+        STEADY_WORLD_FRAMES.store(0, Ordering::Relaxed);
+    }
+}
+
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
@@ -349,6 +369,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 // one-time draw can only be lost once, never forever.
                 p.dropped_once.store(true, Ordering::Relaxed);
             }
+        } else if !p.lasting()
+            && crate::perf_flags::opt_async_world_psos()
+            && STEADY_WORLD_FRAMES.load(Ordering::Relaxed) >= STEADY_WORLD_THRESHOLD
+        {
+            // Already queued on REQUESTED for background workers; skip blocking
+            // wait_for() in steady open-world gameplay so new geometry/decal/prop
+            // PSOs compile asynchronously without freezing the frame.
         } else if waits_for_all() {
             wait_for(p, frame);
         } else {
