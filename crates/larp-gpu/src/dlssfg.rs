@@ -1620,6 +1620,7 @@ pub(crate) fn present(
     let mut made = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
+    let mut mvfg_history: Option<[ID3D12Resource; 2]> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     // The colour without the interface is only wanted where the interface is no
@@ -1760,7 +1761,10 @@ pub(crate) fn present(
                             depth_inverted: inputs.depth_inverted,
                             reset,
                         };
-                        failure = context.generate(list, &frame).err();
+                        match context.generate(list, &frame) {
+                            Ok(kept) => mvfg_history = kept,
+                            Err(why) => failure = Some(why),
+                        }
                     }
                 }
                 let mut post_barriers = [const { std::mem::MaybeUninit::<D3D12_RESOURCE_BARRIER>::uninit() }; MOST_GENERATED as usize + 2];
@@ -1798,8 +1802,9 @@ pub(crate) fn present(
             }
         }
     });
-    // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    // What the list names, until it has run (including MVFG's history textures
+    // referenced by this list, even if a later frame replaces them).
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), mvfg_history)));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {

@@ -1776,28 +1776,10 @@ impl Module {
             a
         };
 
-        let mut handles: Vec<(u32, usize, HandleSig, bool)> = Vec::new();
+        let mut handles: Vec<(u32, usize, HandleSig)> = Vec::new();
         let mut groups: HashMap<HandleSig, Vec<(u32, usize)>> = HashMap::new();
         let mut sig_memo: Vec<Option<HandleSig>> = vec![None; self.insts.len()];
         let mut uniform_memo: Vec<Option<bool>> = vec![None; self.insts.len()];
-        let is_safe_index = |v: V| -> bool {
-            match v {
-                V::Const(_) => true,
-                V::Inst(idx) => match &self.insts[idx as usize].op {
-                    // Clamped via `dx.op.binary.i32` UMin (opcode 40) against a constant bound.
-                    Op::Call(f, a)
-                        if self.funcs[*f as usize].name == "dx.op.binary.i32"
-                            && a.len() == 3
-                            && self.int_k(a[0]).is_some_and(|(_, op)| op == 40)
-                            && (matches!(a[1], V::Const(_)) || matches!(a[2], V::Const(_))) =>
-                    {
-                        true
-                    }
-                    _ => false,
-                },
-                _ => false,
-            }
-        };
         for &b in &tree.order {
             for &i in &self.blocks[b].body {
                 if let Op::Call(f, args) = &self.insts[i as usize].op
@@ -1807,9 +1789,8 @@ impl Module {
                     && super::uniformity::uniform(self, args[1], &mut uniform_memo, 16)
                     && let Some(sig) = self.inst_handle_sig(i, 16, &mut sig_memo)
                 {
-                    let safe_spec = is_safe_index(args[1]);
                     groups.entry(sig.clone()).or_default().push((i, b));
-                    handles.push((i, b, sig, safe_spec));
+                    handles.push((i, b, sig));
                 }
             }
         }
@@ -1843,30 +1824,40 @@ impl Module {
         };
 
         // True iff every path leaving `from` hits some block in `targets` before
-        // exiting the function (proving hoisting to `from` is non-speculative).
+        // exiting the function OR entering a target-avoiding cycle (proving
+        // hoisting to `from` is strictly non-speculative).
         let must_reach = |from: usize, targets: &[usize]| -> bool {
-            let mut visited = vec![false; n];
-            let mut stack = vec![from];
-            visited[from] = true;
-            while let Some(u) = stack.pop() {
-                if targets.contains(&u) {
-                    continue;
+            // 0 = unvisited, 1 = on-stack, 2 = proven reaches `targets`
+            let mut color = vec![0u8; n];
+            fn dfs(
+                blocks: &[super::Block],
+                u: usize,
+                targets: &[usize],
+                color: &mut [u8],
+            ) -> bool {
+                if targets.contains(&u) || color[u] == 2 {
+                    return true;
                 }
-                let succs = successors(self.blocks[u].term);
+                if color[u] == 1 {
+                    return false; // target-avoiding cycle
+                }
+                color[u] = 1;
+                let succs = successors(blocks[u].term);
                 if succs.is_empty() {
                     return false;
                 }
                 for &s in succs.iter() {
-                    if !visited[s] {
-                        visited[s] = true;
-                        stack.push(s);
+                    if !dfs(blocks, s, targets, color) {
+                        return false;
                     }
                 }
+                color[u] = 2;
+                true
             }
-            true
+            dfs(&self.blocks, from, targets, &mut color)
         };
 
-        for (h, b, sig, safe_spec) in handles {
+        for (h, b, sig) in handles {
             let Some(min_d) = handle_min_depth(h, &mut depth_memo) else {
                 continue;
             };
@@ -1882,7 +1873,7 @@ impl Module {
                 if min_d <= depth[lca]
                     && lca != b
                     && depth[lca] < depth[b]
-                    && (safe_spec || must_reach(lca, &target_blocks))
+                    && must_reach(lca, &target_blocks)
                 {
                     goal = Some(lca);
                 }
@@ -1896,7 +1887,7 @@ impl Module {
                     && min_d <= depth[exit_dom]
                     && depth[exit_dom] < depth[b]
                     && goal.is_none_or(|g| depth[exit_dom] < depth[g])
-                    && (safe_spec || must_reach(exit_dom, &[b]))
+                    && must_reach(exit_dom, &[b])
                 {
                     goal = Some(exit_dom);
                 }

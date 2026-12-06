@@ -392,7 +392,7 @@ impl Context {
 
     /// Records the generation of `f.outputs.len()` frames between the frame before and `f`'s picture on `list`,
     /// at even steps; Err: what failed.
-    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
+    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<Option<[ID3D12Resource; 2]>, String> {
         let host = crate::host::host().ok_or("no host device")?;
         let device = &host.device;
         let shared = shared(device)?;
@@ -404,7 +404,7 @@ impl Context {
         }
         let count = f.outputs.len().min(MOST as usize);
         if count == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
         // Our copies of the frame's depth and motion vectors for the next generation: like the inputs, made again
@@ -426,12 +426,11 @@ impl Context {
         if !fits(&history.depth, f.depth) || !fits(&history.vectors, f.vectors) {
             let new_depth = make_resource(&like(f.depth), HISTORY_REST, "the depth before")?;
             let new_vectors = make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?;
-            if let Some(old) = history.depth.replace(new_depth) {
-                crate::host::retire(old);
-            }
-            if let Some(old) = history.vectors.replace(new_vectors) {
-                crate::host::retire(old);
-            }
+            // Previous lists retain their own `depth_a` / `vectors_a` handles on
+            // the presenter's fence retirement list (`dlssfg.rs`), so replacing
+            // the context's slots here never releases an in-flight history texture.
+            history.depth = Some(new_depth);
+            history.vectors = Some(new_vectors);
             history.valid = false;
         }
         let (Some(depth_a), Some(vectors_a)) = (history.depth.clone(), history.vectors.clone()) else {
@@ -585,7 +584,7 @@ impl Context {
         history.render = f.render;
         history.vectors_scale = f.vectors_scale;
         history.valid = true;
-        Ok(())
+        Ok(Some([depth_a, vectors_a]))
     }
 }
 

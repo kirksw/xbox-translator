@@ -10056,6 +10056,13 @@ impl Host {
                 crate::heapfeed::send(self, this_submission);
             }
         }
+        if crate::heapfeed::queued() {
+            // Staging allocation failed partway and left unflushed writes in
+            // `pending_small`: settle in-flight submissions to reclaim upload
+            // arenas and retry once before this submission executes.
+            self.settle(&mut submitted, 0);
+            crate::heapfeed::send(self, this_submission);
+        }
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.

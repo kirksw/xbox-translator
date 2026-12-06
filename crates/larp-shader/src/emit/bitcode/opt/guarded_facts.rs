@@ -315,10 +315,12 @@ impl Module {
             in_work[i as usize] = false;
             let Some(d) = demand[i as usize] else { continue };
             if let Some((a, b)) = is_i1_and(self, i) {
-                let (first, second) = if a <= b { (a, b) } else { (b, a) };
-                push(&mut demand, &mut in_work, &mut work, first, d);
-                let sd = arm_true(&self.insts, d, first);
-                push(&mut demand, &mut in_work, &mut work, second, sd);
+                // Do not propagate `a == true` across a strict `and` into `b`:
+                // stripping a masking `select` inside `b` can expose poison when
+                // `a` is false. Conjunction facts still propagate into `select`
+                // arms via `arm_true`.
+                push(&mut demand, &mut in_work, &mut work, a, d);
+                push(&mut demand, &mut in_work, &mut work, b, d);
                 continue;
             }
             match &self.insts[i as usize].op {
@@ -412,20 +414,9 @@ impl Module {
                 let i = self.blocks[b].body[n];
                 let Some(d) = demand[i as usize] else { continue };
                 if let Some((a, b2)) = is_i1_and(self, i) {
-                    let (a_first, first, second) =
-                        if a <= b2 { (true, a, b2) } else { (false, b2, a) };
-                    let sd = arm_true(&self.insts, d, first);
-                    let nfirst = subst(self, first, &d);
-                    let nsecond = subst(self, second, &sd);
-                    if nsecond != second {
-                        // Guarding `second` with `first == true` can strip a
-                        // masking `select`, exposing poison when `first` is
-                        // false. Emit LLVM's poison-safe logical-and `select`
-                        // (`select nfirst, nsecond, false`) instead of strict `and`.
-                        self.insts[i as usize].op = Op::Select(nfirst, nsecond, false_k);
-                        changed = true;
-                    } else if nfirst != first {
-                        let (na, nb) = if a_first { (nfirst, second) } else { (second, nfirst) };
+                    let na = subst(self, a, &d);
+                    let nb = subst(self, b2, &d);
+                    if (na, nb) != (a, b2) {
                         self.insts[i as usize].op = Op::Bin(Bin::And, na, nb);
                         changed = true;
                     }

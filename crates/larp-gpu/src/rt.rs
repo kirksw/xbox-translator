@@ -2574,15 +2574,14 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             return;
         };
         let (resource, gpu) = (block, dest);
-        // Bottom-level compaction shares the source's immutable positions range
-        // copy-on-write (`Range::owners` prevents in-place overwrites while shared),
-        // avoiding duplicate pool allocations, sparse chunk mapping and GPU `COPY`
-        // passes. Non-compact bottom-level clones keep their own copy so a later
-        // same-size update of the source BLAS still updates in place and keeps
-        // existing TLAS per-instance pool offsets valid. Top-level copies also keep
-        // their own instance-array copy because top-level rebuilds overwrite their
-        // array in place via `ARRAYS`.
-        let (range, copy_gpu) = if !top && compact.is_some() {
+        // Immutable bottom-level structures (`!updatable`) can never be updated in
+        // place, so both compaction and clone safely share the source's positions
+        // range copy-on-write (`Range::owners`). Updatable bottom-level structures
+        // and top-level structures allocate their own range so later in-place
+        // updates never force a new pool offset while an existing TLAS still
+        // references the old offset. Under bottom-level positions-pool pressure,
+        // fall back to sharing rather than dropping the hardware AS copy itself.
+        let (range, copy_gpu) = if !top && !updatable {
             (from_range.clone(), false)
         } else {
             let fits =
@@ -2596,13 +2595,17 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 own.or_else(|| allocate(f.len, f.triangles, f.array))
             });
             if from_range.is_some() && range.is_none() {
-                // No room for the instance array: no host structure.
-                let old = gone(m, dest);
-                drop(guard);
-                drop(old);
-                return;
+                if top {
+                    // No room for the instance array: no host structure.
+                    let old = gone(m, dest);
+                    drop(guard);
+                    drop(old);
+                    return;
+                }
+                (from_range.clone(), false)
+            } else {
+                (range, true)
             }
-            (range, true)
         };
         let how = if compact.is_some() {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT

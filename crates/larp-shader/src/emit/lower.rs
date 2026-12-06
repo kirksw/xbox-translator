@@ -1060,6 +1060,8 @@ pub(super) fn lane_uniform(
                         && v.sdwa.is_none()
                         && !name.starts_with("v_mbcnt")
                         && !name.starts_with("v_cmpx")
+                        && !name.starts_with("v_cndmask")
+                        && !name.starts_with("v_div_fmas")
                         && !name.contains("lane") =>
                 {
                     v.src.clone()

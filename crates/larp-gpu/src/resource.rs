@@ -1308,9 +1308,23 @@ fn evented_from_creation(this: This, kind: Creation) {
         if !within(p, size) {
             continue;
         }
-        resource(p).host.evented.store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Some(host) = host_copy_made(p) {
-            crate::texevents::object_made(p, &host);
+        let r = resource(p);
+        if let Some((host, _)) = r.host.made.get() {
+            r.host.evented.store(true, std::sync::atomic::Ordering::Release);
+            crate::texevents::object_made(p, host);
+        } else {
+            // Serialize with any in-progress host texture creation so either the
+            // creator observes `evented == true` BEFORE publishing `made`, or we
+            // observe `made` here after creation completes — never skipping
+            // `object_made` and never exposing `made` before the upload is queued.
+            let existing = {
+                let _init = r.host.init.lock().unwrap_or_else(|e| e.into_inner());
+                r.host.evented.store(true, std::sync::atomic::Ordering::Release);
+                r.host.made.get().map(|(h, _)| h.clone())
+            };
+            if let Some(host) = existing {
+                crate::texevents::object_made(p, &host);
+            }
         }
     }
 }
@@ -1604,24 +1618,17 @@ fn hosted_ref<'a>(this: This, make: bool) -> Option<&'a Made> {
     // submission, and fed from then on. Before publishing into `made`:
     // a thread that sees the host copy finds it fed once its upload is
     // queued. So is one the host writes that the title wrote by a lock.
-    let mut uploaded = false;
+    // A texture of the title's events: filled whole from title memory
+    // now (what its last event left there), ahead of the next
+    // submission, and fed from then on. Before publishing into `made`:
+    // `r.host.init` serializes with `evented` updates when `made` is unset,
+    // so a consumer that observes `made` always sees the upload already queued.
     if r.host.evented.load(std::sync::atomic::Ordering::Acquire)
         || r.host.locked.load(std::sync::atomic::Ordering::Acquire)
     {
         crate::texevents::object_made(this, &host);
-        uploaded = true;
     }
-    let _ = r.host.made.set((host.clone(), twin));
-    // Dekker re-check after publishing `made`: if another thread set `evented`
-    // or `locked` and checked `host_copy_made` just before `made.set`, we catch
-    // it here so neither side can skip `object_made`.
-    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-    if !uploaded
-        && (r.host.evented.load(std::sync::atomic::Ordering::SeqCst)
-            || r.host.locked.load(std::sync::atomic::Ordering::SeqCst))
-    {
-        crate::texevents::object_made(this, &host);
-    }
+    let _ = r.host.made.set((host, twin));
     // Slots the title wrote with views of it while it had no host copy
     // are made before the next submission runs.
     crate::descriptor::texture_made(this as usize);
