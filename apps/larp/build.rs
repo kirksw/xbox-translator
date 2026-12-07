@@ -99,10 +99,17 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, heap_size: Option<u32>) -> Result<(), String> {
+fn compile(
+    dxc: &Path,
+    from: &Path,
+    to: &Path,
+    profile: &str,
+    heap_size: Option<u32>,
+    opt_flag: &str,
+) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
-    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug"]);
+    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt_flag, "-Qstrip_reflect", "-Qstrip_debug"]);
     if let Some(size) = heap_size {
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
@@ -163,16 +170,24 @@ fn replacements() {
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
-        for (dir, wide) in [(out.clone(), false), (out.join("heap-2097152"), true)] {
-            if wide && !uses_layout {
-                continue;
-            }
+        let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
+        let variants: Vec<(PathBuf, Option<u32>, &str)> = [
+            (out.clone(), uses_layout.then_some(1_000_000), "-O3"),
+        ]
+        .into_iter()
+        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3")))
+        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od")))
+        .chain((needs_nvidia_od && uses_layout).then(|| {
+            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od")
+        }))
+        .collect();
+        for (dir, heap_size, opt_flag) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 })) {
+            if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, heap_size, opt_flag) {
                 failed.push(e);
             }
         }
