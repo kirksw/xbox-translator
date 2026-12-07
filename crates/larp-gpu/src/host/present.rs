@@ -137,6 +137,41 @@ impl Plots {
 }
 
 /// The frame rate, shown in the window's caption every second and logged
+/// Per-frame hitch breakdown buckets (microseconds), reset at every `Present`.
+pub(crate) const HITCH_PRESENT_DRAIN: usize = 0;
+pub(crate) const HITCH_RELEASE_HELD: usize = 1;
+pub(crate) const HITCH_THIN_WAIT: usize = 2;
+pub(crate) const HITCH_HEAP_WAIT: usize = 3;
+pub(crate) const HITCH_SUBMIT_LOCK: usize = 4;
+pub(crate) const HITCH_SWEEP: usize = 5;
+pub(crate) const HITCH_TEX_SEND: usize = 6;
+pub(crate) const HITCH_PREP: usize = 7;
+pub(crate) const HITCH_GPU_WAIT: usize = 8;
+
+static HITCH_US: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+
+/// Threshold in microseconds above which a single frame emits a breakdown line.
+/// Controlled by `LARP_HITCH_MS` (default `33.3` ms; `0` disables).
+#[inline]
+pub(crate) fn hitch_threshold_us() -> u64 {
+    static THRESHOLD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *THRESHOLD.get_or_init(|| match std::env::var("LARP_HITCH_MS") {
+        Ok(v) => match v.trim().parse::<f64>() {
+            Ok(ms) if ms <= 0.0 => 0,
+            Ok(ms) if ms.is_finite() => (ms * 1000.0).round() as u64,
+            _ => 33_300,
+        },
+        Err(_) => 33_300,
+    })
+}
+
+#[inline]
+pub(crate) fn hitch_add(slot: usize, us: u64) {
+    if us > 0 && hitch_threshold_us() > 0 {
+        HITCH_US[slot].fetch_add(us, Ordering::Relaxed);
+    }
+}
+
 /// every few seconds.
 struct Meter {
     since: std::time::Instant,
@@ -144,6 +179,7 @@ struct Meter {
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
+    last_frame_drawn: u64,
     logged: std::time::Instant,
     /// When the frame before was presented, and the times between
     /// presents since the last logged line, in microseconds
@@ -164,6 +200,7 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
+            last_frame_drawn: crate::draw::drawn(),
             logged: now,
             presented: None,
             intervals: Vec::new(),
@@ -208,8 +245,38 @@ impl Meter {
     /// Counts a presented frame.
     pub(super) fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
-        if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+        let interval_us = self
+            .presented
+            .replace(now)
+            .map(|before| (now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+        if let Some(us) = interval_us {
+            self.intervals.push(us);
+        }
+        let hitch_thresh = hitch_threshold_us();
+        if hitch_thresh > 0 {
+            let b = HITCH_US.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
+            let now_drawn = crate::draw::drawn();
+            let frame_draws = now_drawn.saturating_sub(self.last_frame_drawn);
+            self.last_frame_drawn = now_drawn;
+            if let Some(us) = interval_us
+                && u64::from(us) >= hitch_thresh
+            {
+                let ms = |v: u64| v as f64 / 1000.0;
+                tracing::info!(
+                    "hitch: {:.1} ms (draws={} | present: drain={:.1} held={:.1} | worker: thin_wait={:.1} heap_wait={:.1} lock={:.1} sweep={:.1} prep={:.1}[tex={:.1}] gpu_wait={:.1} ms)",
+                    f64::from(us) / 1000.0,
+                    frame_draws,
+                    ms(b[HITCH_PRESENT_DRAIN]),
+                    ms(b[HITCH_RELEASE_HELD]),
+                    ms(b[HITCH_THIN_WAIT]),
+                    ms(b[HITCH_HEAP_WAIT]),
+                    ms(b[HITCH_SUBMIT_LOCK]),
+                    ms(b[HITCH_SWEEP]),
+                    ms(b[HITCH_PREP]),
+                    ms(b[HITCH_TEX_SEND]),
+                    ms(b[HITCH_GPU_WAIT]),
+                );
+            }
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");

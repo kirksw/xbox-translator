@@ -6163,6 +6163,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
+    present::hitch_add(present::HITCH_GPU_WAIT, us);
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -9903,12 +9904,21 @@ impl Host {
         crate::copystat::submission_begins();
         // Diagnostics: the phases of the submission (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
+        let hitch_on = present::hitch_threshold_us() > 0;
+        let t_heap = hitch_on.then(std::time::Instant::now);
         // Resolve any deferred heap-pass tickets before taking `self.submitted`
         // so waiting on an in-flight heap pass never stalls other submissions.
         resolve_pending_heap_spans(runs);
+        if let Some(t) = t_heap {
+            present::hitch_add(present::HITCH_HEAP_WAIT, t.elapsed().as_micros() as u64);
+        }
+        let t_lock = hitch_on.then(std::time::Instant::now);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = t_lock {
+            present::hitch_add(present::HITCH_SUBMIT_LOCK, t.elapsed().as_micros() as u64);
+        }
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -9951,13 +9961,21 @@ impl Host {
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if !behind {
+            let t_sweep = hitch_on.then(std::time::Instant::now);
             sweep();
+            if let Some(t) = t_sweep {
+                present::hitch_add(present::HITCH_SWEEP, t.elapsed().as_micros() as u64);
+            }
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
             // Run sweep without draining the GPU pipeline: stage::sweep and
             // shadow::let_go_idle guard in-flight resources via IDLE_FRAMES,
             // refcounts, and deferred retirement (`retire_release`).
+            let t_sweep = hitch_on.then(std::time::Instant::now);
             sweep();
+            if let Some(t) = t_sweep {
+                present::hitch_add(present::HITCH_SWEEP, t.elapsed().as_micros() as u64);
+            }
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
@@ -10220,7 +10238,11 @@ impl Host {
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
+        let t_tex = hitch_on.then(std::time::Instant::now);
         self.texture_send(this_submission);
+        if let Some(t) = t_tex {
+            present::hitch_add(present::HITCH_TEX_SEND, t.elapsed().as_micros() as u64);
+        }
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -10353,7 +10375,9 @@ impl Host {
                     l.deferred().writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)).collect::<Vec<_>>()
                 })
                 .collect();
-            SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
+            let prep_us = (prepared - started).saturating_sub(settled).as_micros() as u64;
+            SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
+            present::hitch_add(present::HITCH_PREP, prep_us);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock, before);
@@ -10480,8 +10504,12 @@ impl Host {
         crate::cardzones::layers_unread();
         FINISHED.fetch_max(this_submission, Ordering::Release);
         let gpu = prepared.elapsed();
-        SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
-        SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+        let prep_us = (prepared - started).as_micros() as u64;
+        let gpu_us = gpu.as_micros() as u64;
+        SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
+        SUBMISSION_US[1].fetch_add(gpu_us, Ordering::Relaxed);
+        present::hitch_add(present::HITCH_PREP, prep_us);
+        present::hitch_add(present::HITCH_GPU_WAIT, gpu_us);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
@@ -12621,7 +12649,7 @@ fn pump() {
 }
 
 mod list;
-mod present;
+pub(crate) mod present;
 use present::Presenter;
 pub(crate) use present::present_flags;
 

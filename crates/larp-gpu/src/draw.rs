@@ -1067,12 +1067,10 @@ struct Built {
     /// slot of the table.
     owed: u32,
     owing: Vec<u64>,
-    /// Conservative summary of whether any entry in `entries` has
-    /// `Lasts::Counts` or `Lasts::Opening` (maintained in `owe()` and
-    /// `stand()` so `stage_lists` can skip `stand()` when `counts` only moved
-    /// on a category this table does not contain).
-    has_lasts_counts: bool,
-    has_lasts_opening: bool,
+    /// Bitmask of [`Lasts`] categories present in `entries` (bit `Lasts::* as u8`),
+    /// maintained in `owe()` and `stand()` so `stage_lists` and `stand()` can skip
+    /// invalidation when `counts` only moved on categories this table does not contain.
+    lasts_mask: u8,
     /// By slot of the table, its entry's place in `entries` plus one (0: the
     /// layout names none there).
     at: Vec<u16>,
@@ -1156,6 +1154,15 @@ struct Counts {
     objects: u64,
 }
 
+impl Counts {
+    #[inline]
+    fn dirty_mask(self, now: Self) -> u8 {
+        (u8::from(self.buffers != now.buffers) << (Lasts::Buffers as u8))
+            | (u8::from(self.textures != now.textures) << (Lasts::Textures as u8))
+            | (u8::from(self.objects != now.objects) << (Lasts::Opening as u8))
+    }
+}
+
 /// The entries of a table a stage reads: those it names (`TablePlan::named`,
 /// by entry, and as bits) and those a bind selects beside them (by a root
 /// constant, or moved halves through), in order.
@@ -1214,8 +1221,7 @@ impl Built {
         self.persistent_carry_ok = false;
         self.unique_slots = false;
         self.owed = 0;
-        self.has_lasts_counts = false;
-        self.has_lasts_opening = false;
+        self.lasts_mask = 0;
         reuse_built_vec(&mut self.entries);
         reuse_built_vec(&mut self.owing);
         reuse_built_vec(&mut self.at);
@@ -1270,12 +1276,13 @@ const LASTS_SHIFT: u32 = 27;
 /// an open lock the list must note, `crate::bufobj::opened`); while the
 /// list stands (a copy whose card buffer is the layer's, held by the list;
 /// a constant view's place; the null slot).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 enum Lasts {
-    Counts = 0,
+    Buffers = 0,
     Opening = 1,
     List = 2,
+    Textures = 3,
 }
 
 impl Lasts {
@@ -1283,7 +1290,8 @@ impl Lasts {
         match entry >> LASTS_SHIFT & 3 {
             1 => Lasts::Opening,
             2 => Lasts::List,
-            _ => Lasts::Counts,
+            3 => Lasts::Textures,
+            _ => Lasts::Buffers,
         }
     }
 }
@@ -1428,7 +1436,8 @@ enum Steady {
 impl Steady {
     fn lasts(self) -> Lasts {
         match self {
-            Steady::Read | Steady::Any | Steady::Texture => Lasts::Counts,
+            Steady::Read | Steady::Any => Lasts::Buffers,
+            Steady::Texture => Lasts::Textures,
             Steady::Held { .. } => Lasts::List,
             Steady::Object => Lasts::Opening,
         }
@@ -1559,13 +1568,13 @@ impl Seen {
                 self.textures_now(list);
                 self.texture.test(n)
             })
-            .then_some(Lasts::Counts)
+            .then_some(Lasts::Textures)
         } else if kind == ResourceType::Uav {
             if self.owned_write.test(n) {
                 return Some(Lasts::List);
             }
             self.refreshes_now(list);
-            self.write.test(n).then_some(Lasts::Counts)
+            self.write.test(n).then_some(Lasts::Buffers)
         } else {
             if self.owned_read.test(n) {
                 return Some(Lasts::List);
@@ -1574,7 +1583,7 @@ impl Seen {
                 return Some(Lasts::Opening);
             }
             self.refreshes_now(list);
-            self.read.test(n).then_some(Lasts::Counts)
+            self.read.test(n).then_some(Lasts::Buffers)
         }
     }
 
@@ -3167,22 +3176,19 @@ impl State {
 
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
-    pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+    fn cache_topology(&mut self, topology: u32) -> bool {
+        if self.topology_set && self.topology == topology {
+            return false;
+        }
         self.topology = topology;
         self.topology_set = true;
-        let host = match topology {
-            RECTANGLES => 4,
-            TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
-                once!(topology, "topology: a console topology is drawn as a triangle list");
-                4
-            }
-            t => t,
-        };
-        // SAFETY: an open list.
-        unsafe {
-            list.list
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
-        };
+        true
+    }
+
+    pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+        if self.cache_topology(topology) {
+            emit_topology(list, topology);
+        }
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
@@ -3539,31 +3545,80 @@ impl State {
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
     /// on the host list at once, and kept for [`State::replay`].
-    pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+    fn cache_viewports(&mut self, viewports: &[D3D12_VIEWPORT]) -> bool {
+        if !self.viewports.is_empty() && viewports_eq(&self.viewports, viewports) {
+            return false;
+        }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
-        crate::draw::viewports(list, viewports);
+        true
+    }
+
+    pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+        if self.cache_viewports(viewports) {
+            crate::draw::viewports(list, viewports);
+        }
+    }
+
+    fn cache_scissors(&mut self, rects: &[RECT]) -> bool {
+        if !self.scissors.is_empty() && rects_eq(&self.scissors, rects) {
+            return false;
+        }
+        self.scissors.clear();
+        self.scissors.extend_from_slice(rects);
+        true
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
-        self.scissors.clear();
-        self.scissors.extend_from_slice(rects);
-        crate::draw::scissors(list, rects);
+        if self.cache_scissors(rects) {
+            crate::draw::scissors(list, rects);
+        }
+    }
+
+    fn cache_blend_factor(&mut self, factor: Option<&[f32; 4]>) -> bool {
+        if let (Some(prev), Some(next)) = (self.blend, factor)
+            && f32_array_eq(&prev, next)
+        {
+            return false;
+        }
+        self.blend = factor.copied();
+        true
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
-        self.blend = factor.copied();
-        crate::draw::blend_factor(list, factor);
+        if self.cache_blend_factor(factor) {
+            crate::draw::blend_factor(list, factor);
+        }
+    }
+
+    fn cache_stencil_ref(&mut self, reference: u32) -> bool {
+        if self.stencil == Some(reference) {
+            return false;
+        }
+        self.stencil = Some(reference);
+        true
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
-        self.stencil = Some(reference);
-        crate::draw::stencil_ref(list, reference);
+        if self.cache_stencil_ref(reference) {
+            crate::draw::stencil_ref(list, reference);
+        }
+    }
+
+    fn cache_depth_bounds(&mut self, min: f32, max: f32) -> bool {
+        if let Some(prev) = self.depth_bounds
+            && f32_array_eq(&prev, &[min, max])
+        {
+            return false;
+        }
+        self.depth_bounds = Some([min, max]);
+        true
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
-        self.depth_bounds = Some([min, max]);
-        crate::draw::depth_bounds(list, min, max);
+        if self.cache_depth_bounds(min, max) {
+            crate::draw::depth_bounds(list, min, max);
+        }
     }
 
     /// Work of the layer's recorded on the host list set its own compute root signature and
@@ -3612,9 +3667,6 @@ impl State {
         self.invalidate_roots();
         self.input_vertex = None;
         self.input_index = None;
-        if self.topology_set {
-            self.set_topology(list, self.topology);
-        }
         if self.targets_set {
             self.targets_viewed(list);
         } else {
@@ -3623,12 +3675,14 @@ impl State {
             // SAFETY: an open list.
             unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
         }
+        if self.topology_set {
+            emit_topology(list, self.topology);
+        }
         if !self.viewports.is_empty() {
             crate::draw::viewports(list, &self.viewports);
         }
         if !self.scissors.is_empty() {
-            let rects = std::mem::take(&mut self.scissors);
-            self.set_scissors(list, &rects);
+            crate::draw::scissors(list, &self.scissors);
         }
         if let Some(factor) = self.blend {
             crate::draw::blend_factor(list, Some(&factor));
@@ -5868,6 +5922,7 @@ impl State {
     /// The host slot of the title's slot that the table entry `u` names,
     /// made from the title's record, and the memory of its view made
     /// readable for the draw.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
@@ -5899,6 +5954,7 @@ impl State {
 
     /// Whether the table entry `u` names lies at or past the host heap's
     /// count: the title's slot there has no host slot of its own.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     fn past_host(&self, u: &UsedResource, compute: bool) -> bool {
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return false;
@@ -5918,13 +5974,85 @@ impl State {
     /// records. (The translator reads every view descriptor of a table
     /// through the stage's lists; such a stage reads samplers alone through
     /// its tables.)
+    fn mirror_sampler_used(&self, list: &HostList, used: &[UsedResource], compute: bool) {
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            let mut cached: Option<(usize, &crate::descriptor::Heap, &crate::descriptor::host::HostHeap)> = None;
+            let roots = self.roots_ref(compute);
+            for u in used {
+                let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+                    continue;
+                };
+                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                let (heap, host) = match cached {
+                    Some((k, h, hh)) if k == self.heaps[1] && h.index(handle).is_some() => (h, hh),
+                    _ => {
+                        let Some(h) = self.heap_of(handle) else { continue };
+                        let Some(hh) = h.host() else { continue };
+                        if self.heaps[1] != 0 && std::ptr::from_ref(h) as usize == self.heaps[1] {
+                            cached = Some((self.heaps[1], h, hh));
+                        }
+                        (h, hh)
+                    }
+                };
+                let Some(index) = heap.index(handle) else { continue };
+                if index < host.count() {
+                    host.mirror_sampler_fast(index, handle);
+                }
+            }
+            let _ = list;
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        for u in used {
+            if !self.past_host(u, compute) {
+                self.table_entry(list, u, compute);
+            }
+        }
+    }
+
     fn sampler_tables(&self, list: &HostList, used: &[UsedResource], compute: bool) {
         #[cfg(feature = "diagnostics")]
         let _whole = {
             use crate::descriptor::host::drawstat;
             drawstat::span(drawstat::TABLES, drawstat::TABLES_T)
         };
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            let mut cached: Option<(usize, &crate::descriptor::Heap, &crate::descriptor::host::HostHeap)> = None;
+            let roots = self.roots_ref(compute);
+            for u in used {
+                let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+                    continue;
+                };
+                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                let (heap, host) = match cached {
+                    Some((k, h, hh)) if k == self.heaps[1] && h.index(handle).is_some() => (h, hh),
+                    _ => {
+                        let Some(h) = self.heap_of(table) else { continue };
+                        if !h.samplers() {
+                            continue;
+                        }
+                        let Some(hh) = h.host() else { continue };
+                        if self.heaps[1] != 0 && std::ptr::from_ref(h) as usize == self.heaps[1] {
+                            cached = Some((self.heaps[1], h, hh));
+                        }
+                        (h, hh)
+                    }
+                };
+                if !heap.samplers() {
+                    continue;
+                }
+                let Some(index) = heap.index(handle) else { continue };
+                if index < host.count() {
+                    host.mirror_sampler_fast(index, handle);
+                }
+            }
+            let _ = list;
+            return;
+        }
         // (The plan's entries read through tables.)
+        #[cfg(feature = "diagnostics")]
         for u in used {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
                 continue;
@@ -6058,11 +6186,7 @@ impl State {
             // is a sampler heap: the table is of the view heap exactly
             // when it lies in it.)
             let Some(first) = heap.index(table) else {
-                for u in &table_plan.used {
-                    if !self.past_host(u, compute) {
-                        self.table_entry(list, u, compute);
-                    }
-                }
+                self.mirror_sampler_used(list, &table_plan.used, compute);
                 continue;
             };
             #[cfg(feature = "diagnostics")]
@@ -6126,11 +6250,7 @@ impl State {
                     if b.counts == now {
                         b.owed == 0 || (fast_draw && !b.owes_any(&reads))
                     } else if fast_draw && b.counts.moved == now.moved {
-                        let emptied = (b.counts.buffers, b.counts.textures) != (now.buffers, now.textures);
-                        let opened = b.counts.objects != now.objects;
-                        (!emptied || !b.has_lasts_counts)
-                            && (!opened || !b.has_lasts_opening)
-                            && !b.owes_any(&reads)
+                        (b.counts.dirty_mask(now) & b.lasts_mask) == 0 && !b.owes_any(&reads)
                     } else {
                         false
                     }
@@ -6531,8 +6651,8 @@ impl State {
             };
             // What lasted until a count that moved is owed again by a
             // carried entry, as by a standing list's below.
-            let emptied = (built.counts.buffers, built.counts.textures) != (now.buffers, now.textures);
-            let opened = built.counts.objects != now.objects;
+            let dirty = built.counts.dirty_mask(now);
+            let carry_dirty = (dirty & built.lasts_mask) != 0;
             // Whether a word is another than the list before had there (the
             // draws recorded before read that list where it lies).
             let mut changed = !from_before;
@@ -6546,8 +6666,7 @@ impl State {
             #[cfg(not(feature = "diagnostics"))]
             let fast_carry = self.mode.fast_draw
                 && in_place
-                && !emptied
-                && !opened
+                && !carry_dirty
                 && matches!(described, Described::Transient(_));
             for i in 0..built.entries.len() {
                 let e = built.entries[i];
@@ -6631,14 +6750,14 @@ impl State {
                     Some(old) if carries(old) => {
                         #[cfg(feature = "diagnostics")]
                         self.carry_checked(list, title(k), host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes, snap);
-                        if self.mode.fast_draw && in_place && !emptied && !opened {
+                        if self.mode.fast_draw && in_place && !carry_dirty {
                             carried += 1;
                             continue;
                         }
-                        let new_e = match Lasts::of(old) {
-                            Lasts::Counts if emptied => old | OWED,
-                            Lasts::Opening if opened => old | OWED,
-                            _ => old,
+                        let new_e = if dirty & (1 << (Lasts::of(old) as u8)) != 0 {
+                            old | OWED
+                        } else {
+                            old
                         };
                         let new_e = flagged(new_e, built.words[k as usize], was_bytes);
                         if built.entries[i] != new_e {
@@ -6732,11 +6851,7 @@ impl State {
                 if built.entries[i] != new_e {
                     built.entries[i] = new_e;
                 }
-                match entry.lasts {
-                    Lasts::Counts => built.has_lasts_counts = true,
-                    Lasts::Opening => built.has_lasts_opening = true,
-                    Lasts::List => {}
-                }
+                built.lasts_mask |= 1 << (entry.lasts as u8);
                 if fast_from_before && ((prev_entry ^ new_e) & OWED != 0) {
                     if new_e & OWED != 0 {
                         built.owing[k as usize / 64] |= 1 << (k % 64);
@@ -6836,22 +6951,21 @@ impl State {
         if built.counts != now {
             // What lasted until a count that moved is owed again: bits
             // emptied, a write lock on a buffer object opened.
-            let emptied = (built.counts.buffers, built.counts.textures) != (now.buffers, now.textures);
-            let opened = built.counts.objects != now.objects;
-            if emptied {
+            let dirty = built.counts.dirty_mask(now);
+            if (built.counts.buffers, built.counts.textures) != (now.buffers, now.textures) {
                 tablefill::add(N::Emptied, 1);
             }
-            if opened {
+            if built.counts.objects != now.objects {
                 tablefill::add(N::Opened, 1);
             }
-            for e in &mut built.entries {
-                match Lasts::of(*e) {
-                    Lasts::Counts if emptied => *e |= OWED,
-                    Lasts::Opening if opened => *e |= OWED,
-                    _ => {}
+            if dirty & built.lasts_mask != 0 {
+                for e in &mut built.entries {
+                    if dirty & (1 << (Lasts::of(*e) as u8)) != 0 {
+                        *e |= OWED;
+                    }
                 }
+                built.owe();
             }
-            built.owe();
             built.counts = now;
         }
         // Nothing owed by any entry: nothing to read.
@@ -6880,11 +6994,7 @@ impl State {
             };
             if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e), snap) {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
-                match lasts {
-                    Lasts::Counts => built.has_lasts_counts = true,
-                    Lasts::Opening => built.has_lasts_opening = true,
-                    Lasts::List => {}
-                }
+                built.lasts_mask |= 1 << (lasts as u8);
                 built.owed -= 1;
                 built.owing[k as usize / 64] &= !(1 << (k % 64));
             }
@@ -7295,7 +7405,7 @@ impl State {
                 count_view(Sight::Repeat);
                 count(staged_kind);
                 as_constants();
-                let lasts = ready.unwrap_or(Lasts::Counts);
+                let lasts = ready.unwrap_or(if hit.texture { Lasts::Textures } else { Lasts::Buffers });
                 return Some(Entry { word: hit.index, owed: ready.is_none(), lasts, own: Own::None });
             }
         }
@@ -7330,7 +7440,7 @@ impl State {
                 count_view(Sight::Repeat);
                 count(staged_kind);
                 as_constants();
-                let lasts = ready.unwrap_or(Lasts::Counts);
+                let lasts = ready.unwrap_or(if q.texture { Lasts::Textures } else { Lasts::Buffers });
                 return Some(Entry { word: q.index, owed: ready.is_none(), lasts, own: Own::None });
             }
         }
@@ -7403,19 +7513,18 @@ impl State {
                     }
                     // (A view whose making noted something is made
                     // readable at every use: the note is counted so.)
-                    if !n.is_some_and(|n| self.seen.ready(list, n, kind, texture).is_some())
+                    let mut ready = n.and_then(|n| self.seen.ready(list, n, kind, texture));
+                    if ready.is_none()
                         && let Some(steady) = after(taken.view(), Some(&taken))
                         && let Some(n) = n
                         && why == 0
                     {
                         self.seen.made_ready(list, n, steady);
+                        ready = self.seen.ready(list, n, kind, texture);
                     }
-                    // Owed at its next read unless the list's bits say the
-                    // slot is ready for the kind.
-                    let ready = n.and_then(|n| self.seen.ready(list, n, kind, texture));
                     count(staged_kind);
                     as_constants();
-                    let lasts = ready.unwrap_or(Lasts::Counts);
+                    let lasts = ready.unwrap_or(if texture { Lasts::Textures } else { Lasts::Buffers });
                     return Some(Entry { word: index, owed: ready.is_none(), lasts, own: Own::None });
                 }
                 Got::Direct(view) | Got::Other(view) => Some(view),
@@ -8732,19 +8841,14 @@ fn walked(entry: u32, found: &Entry) -> u32 {
 }
 
 impl Built {
-    /// Sets `owed`, `owing`, and `has_lasts_*` by the entries in `self.entries`.
+    /// Sets `owed`, `owing`, and `lasts_mask` by the entries in `self.entries`.
     fn owe(&mut self) {
         self.owing.clear();
         self.owing.resize(self.words.len().div_ceil(64), 0);
         self.owed = 0;
-        self.has_lasts_counts = false;
-        self.has_lasts_opening = false;
+        self.lasts_mask = 0;
         for &e in &self.entries {
-            match Lasts::of(e) {
-                Lasts::Counts => self.has_lasts_counts = true,
-                Lasts::Opening => self.has_lasts_opening = true,
-                Lasts::List => {}
-            }
+            self.lasts_mask |= 1 << (Lasts::of(e) as u8);
             if e & OWED != 0 {
                 let k = (e & crate::tablefill::INDEX) as usize;
                 self.owing[k / 64] |= 1 << (k % 64);
@@ -8776,7 +8880,7 @@ impl Built {
 /// How long the work of `readable`'s answer stands; with none, it is owed
 /// at every read.
 fn lasts_of(steady: Option<Steady>) -> Lasts {
-    steady.map_or(Lasts::Counts, Steady::lasts)
+    steady.map_or(Lasts::Buffers, Steady::lasts)
 }
 
 /// What a depth view does with its texture: `DEPTH_READ` if the view
@@ -9192,12 +9296,49 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")
     });
-    if crate::host::host().is_some_and(|h| h.depth_bounds())
-        && let Ok(l1) = list.list.cast::<ID3D12GraphicsCommandList1>()
-    {
-        // SAFETY: an open list on a device that supports depth bounds.
-        unsafe { l1.OMSetDepthBounds(min, max) };
+    if crate::host::host().is_some_and(|h| h.depth_bounds()) {
+        // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList1) on a device that supports depth bounds.
+        unsafe { list.list7.OMSetDepthBounds(min, max) };
     }
+}
+
+fn emit_topology(list: &HostList, topology: u32) {
+    let host = match topology {
+        RECTANGLES => 4,
+        TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
+            once!(topology, "topology: a console topology is drawn as a triangle list");
+            4
+        }
+        t => t,
+    };
+    // SAFETY: an open list.
+    unsafe {
+        list.list
+            .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
+    };
+}
+
+fn f32_array_eq<const N: usize>(a: &[f32; N], b: &[f32; N]) -> bool {
+    a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+fn viewports_eq(a: &[D3D12_VIEWPORT], b: &[D3D12_VIEWPORT]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.TopLeftX.to_bits() == y.TopLeftX.to_bits()
+                && x.TopLeftY.to_bits() == y.TopLeftY.to_bits()
+                && x.Width.to_bits() == y.Width.to_bits()
+                && x.Height.to_bits() == y.Height.to_bits()
+                && x.MinDepth.to_bits() == y.MinDepth.to_bits()
+                && x.MaxDepth.to_bits() == y.MaxDepth.to_bits()
+        })
+}
+
+fn rects_eq(a: &[RECT], b: &[RECT]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| x.left == y.left && x.top == y.top && x.right == y.right && x.bottom == y.bottom)
 }
 
 #[cfg(test)]

@@ -433,6 +433,11 @@ pub(crate) struct Hosted {
     /// The texture and its bytes on the card, once made; `None` inside:
     /// the host had no memory for it.
     made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// Serializes speculative pre-creation and authoritative creation so at
+    /// most one thread allocates for this `Hosted`, and an authoritative call
+    /// cannot commit terminal `None` while a speculative worker holds a live
+    /// texture waiting to publish it.
+    making: Mutex<()>,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -487,7 +492,7 @@ static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// ([`Maker`]), and those the host had no memory for; those made with
 /// another description than the one their footprints were worked out from
 /// (must be 0).
-static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static MADE_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 
@@ -501,6 +506,30 @@ pub(crate) enum Maker {
     Drain = 1,
     /// A bind or a copy that makes a slot showing it.
     Slot = 2,
+    /// Speculative off-submit pre-creation for a mip handle change before
+    /// the submit/drain path consumes it.
+    Precreate = 3,
+}
+
+/// Populates `cell` exclusively under `gate` with `Some(v)` if `make()`
+/// succeeds, without caching a transient `None` failure. Returns `true` only
+/// when this call installed the value.
+fn try_init_non_caching<T>(
+    cell: &OnceLock<Option<T>>,
+    gate: &Mutex<()>,
+    make: impl FnOnce() -> Option<T>,
+) -> bool {
+    if cell.get().is_some() {
+        return false;
+    }
+    let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+    if cell.get().is_some() {
+        return false;
+    }
+    let Some(val) = make() else {
+        return false;
+    };
+    cell.set(Some(val)).is_ok()
 }
 
 impl Hosted {
@@ -513,6 +542,7 @@ impl Hosted {
             desc,
             title: shape.desc,
             made: OnceLock::new(),
+            making: Mutex::new(()),
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -572,6 +602,10 @@ impl Hosted {
     /// that asks while another makes it waits for that one's). `None`:
     /// the host had no memory for it, and has none at any later ask.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
+        if let Some(entry) = self.made.get() {
+            return entry.as_ref().map(|(texture, _)| texture);
+        }
+        let _guard = self.making.lock().unwrap_or_else(|e| e.into_inner());
         self.made
             .get_or_init(|| {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
@@ -609,6 +643,51 @@ impl Hosted {
             })
             .as_ref()
             .map(|(texture, _)| texture)
+    }
+
+    /// Speculatively pre-creates the host texture off the submit thread
+    /// without caching transient allocation failures in `self.made`.
+    ///
+    /// If allocation fails transiently (e.g. VRAM pressure before a trim),
+    /// `self.made` stays uninitialized and `NOT_MADE` is not incremented, so
+    /// the authoritative [`Hosted::texture`] call on the submit/drain path
+    /// can still retry once memory frees up.
+    pub(crate) fn try_precreate(&self) -> bool {
+        let mut installed_bytes = 0u64;
+        let installed = try_init_non_caching(&self.made, &self.making, || {
+            let _zone = larp_tracy::zone!("texture events: eager host texture pre-create");
+            let host = crate::host::host()?;
+            let texture = crate::resource::placed_host_texture(&self.title)?;
+            // SAFETY: plain queries on a live resource and device.
+            let (made, bytes) = unsafe {
+                let made = texture.GetDesc();
+                (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
+            };
+            let d = &self.desc;
+            let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
+                != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
+                || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
+            if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
+                tracing::error!(
+                    ?made,
+                    described = ?d,
+                    "texture events: a host texture was made with another description than the one its levels' \
+                     footprints were worked out from (said once; counted)"
+                );
+            }
+            installed_bytes = bytes;
+            Some((texture, bytes))
+        });
+        if installed {
+            ALIVE[0].fetch_add(1, Relaxed);
+            ALIVE[1].fetch_add(installed_bytes, Relaxed);
+            let sized = &ALIVE_BY[size_class(installed_bytes)];
+            sized[0].fetch_add(1, Relaxed);
+            sized[1].fetch_add(installed_bytes, Relaxed);
+            MADE[self.kind].fetch_add(1, Relaxed);
+            MADE_BY[Maker::Precreate as usize].fetch_add(1, Relaxed);
+        }
+        installed
     }
 
     /// The texture if it was made.
@@ -4378,7 +4457,6 @@ pub(crate) fn report(frames: f64) {
         per(FREED_WRITTEN),
         per(FREED_BINDS),
     );
-    let three = |a: &[AtomicU64; 3]| format!("{}/{}/{}", a[0].load(Relaxed), a[1].load(Relaxed), a[2].load(Relaxed));
     let kinds = |a: &[AtomicU64; 4]| a.iter().map(|n| n.load(Relaxed).to_string()).collect::<Vec<_>>().join("/");
     let by_size = ALIVE_BY
         .iter()
@@ -4393,7 +4471,7 @@ pub(crate) fn report(frames: f64) {
          KiB/1/4 MiB/more: {by_size}), {waiting} uploads waiting ({mb_waiting:.1} MB); since \
          the start host textures made by new address/other levels/another texture/a mip handle {}, retired {}; made \
          by who needed them \
-         first, the texture thread/a drain/a bind or copy making a slot {}, the host had no memory for {}, made with \
+         first, the texture thread/a drain/a bind or copy making a slot/off-submit pre-create {}, the host had no memory for {}, made with \
          another description than their footprints' {} (expected 0)",
         per(RELEASES),
         per(UNMAPS),
@@ -4406,7 +4484,7 @@ pub(crate) fn report(frames: f64) {
         ALIVE[1].load(Relaxed) as f64 / 1e6,
         kinds(&MADE),
         kinds(&RETIRED),
-        three(&MADE_BY),
+        kinds(&MADE_BY),
         NOT_MADE.load(Relaxed),
         MADE_UNLIKE.load(Relaxed),
     );

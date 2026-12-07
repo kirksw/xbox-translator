@@ -992,14 +992,20 @@ pub(crate) extern "system" fn create_list_x(
 }
 
 /// Transfers an upload chunk allocated on a thin front list into the backing
-/// list's [`UploadArena`] so its memory stays alive until detached/reset.
+/// list's [`UploadArena`] so its memory stays alive until detached/reset, and
+/// registers the exact aligned `(at, size)` range with draw state just like
+/// [`allocate_upload`].
 #[cfg_attr(test, allow(dead_code))]
-fn push_upload_chunk(this: This, chunk: Vec<u8>) {
+fn push_upload_chunk(this: This, chunk: Vec<u8>, at: u64, size: u64) {
     if this.is_null() {
         return;
     }
     // SAFETY: `this` is a backing `List` owned exclusively by the thin worker.
-    unsafe { (*this.cast_mut().cast::<List>()).uploads.chunks.push(chunk) };
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    list.uploads.chunks.push(chunk);
+    if list.host.is_some() {
+        list.state.upload_block(at, size);
+    }
 }
 
 /// Allocates a new [`List`] (`is_thin = true` uses the thin capture vtable and

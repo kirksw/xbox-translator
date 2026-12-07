@@ -678,7 +678,10 @@ extern "system" fn thin_allocate_upload(this: This, size: u32, alignment: u32) -
     let pad = base.align_offset(align);
     // SAFETY: `pad < align`, so `pad + size <= len`.
     let place = unsafe { base.add(pad) };
-    front.put(OP_UPLOAD, &[Box::into_raw(Box::new(chunk)) as u64]);
+    front.put(
+        OP_UPLOAD,
+        &[Box::into_raw(Box::new(chunk)) as u64, place as u64, size as u64],
+    );
     place
 }
 
@@ -1192,7 +1195,9 @@ fn translate(list: This, stream: &[u64], abandoned: impl Fn() -> bool) -> bool {
         if op == OP_UPLOAD {
             // SAFETY: boxed `Vec<u8>` allocated by `thin_allocate_upload`, named once.
             let chunk = *unsafe { Box::from_raw(w[0] as *mut Vec<u8>) };
-            super::push_upload_chunk(list, chunk);
+            if !skip {
+                super::push_upload_chunk(list, chunk, w[1], w[2]);
+            }
             continue;
         }
         if op == OP_EXTERNAL {
