@@ -747,9 +747,9 @@ enum Room {
     Open,
     /// The queue is full: the command comes back for the slow path.
     Full(Command),
-    /// The queue was closed: the command is dropped (a status releases its
-    /// array, a read its file).
-    Closed,
+    /// The queue was closed: the command comes back so the caller can drop it
+    /// (and notify `mips::landed(false)` for mip reads) outside all locks.
+    Closed(Command),
 }
 
 /// Pushes `command` if the queue has room, without the scheduler's lock: the
@@ -758,7 +758,7 @@ enum Room {
 fn try_enqueue(shared: &Unsubmitted, command: Command) -> Room {
     let mut commands = shared.lock();
     if shared.closed.load(Ordering::Acquire) {
-        return Room::Closed;
+        return Room::Closed(command);
     }
     // One slot stays free, as the console's count of empty slots says.
     if shared.in_flight.load(Ordering::Relaxed) + commands.len() + 1 >= shared.room() {
@@ -1100,12 +1100,13 @@ impl Lanes {
 
     /// Moves a queue's commands, drained by the caller, to the workers;
     /// `early` when the title has not asked for it ([`queue`]). Returns how
-    /// many of them were reads, which is how many workers to wake.
+    /// many of them were reads (workers to wake) plus any unrun commands that
+    /// were rejected because the lane closed/vanished (caller must pass them
+    /// to [`drop_unrun_all`] outside locks).
     ///
     /// `commands` comes from [`take_commands`] before the caller took this
-    /// lock (the lock order on [`Unsubmitted`]); a lane that has closed drops
-    /// them here, which releases their arrays and files.
-    fn submit(&mut self, id: u64, commands: Vec<Command>, early: bool) -> usize {
+    /// lock (the lock order on [`Unsubmitted`]).
+    fn submit(&mut self, id: u64, commands: Vec<Command>, early: bool) -> (usize, Vec<Command>) {
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind (looked at before the lane is borrowed).
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
@@ -1115,7 +1116,7 @@ impl Lanes {
             for command in &commands {
                 ranges.remove(command_destination(command));
             }
-            return 0;
+            return (0, commands);
         };
         if !self
             .lanes
@@ -1126,16 +1127,16 @@ impl Lanes {
         }
         if self.lanes.get(&id).is_none_or(|l| l.closed) {
             // Closed: the batch never runs. Its ranges were indexed at
-            // enqueue, so unindex them here (the commands go when `commands`
-            // drops at this function's end).
+            // enqueue, so unindex them here and return commands for caller
+            // cleanup outside locks.
             let mut ranges = ranges(&self.destinations);
             for command in &commands {
                 ranges.remove(command_destination(command));
             }
-            return 0;
+            return (0, commands);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return 0;
+            return (0, commands);
         };
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
@@ -1167,25 +1168,29 @@ impl Lanes {
         self.pending += reads;
         lane.flush();
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
-        reads
+        (reads, Vec::new())
     }
 
     /// Ends a queue's hold on what it had not started: nothing enqueued
     /// runs, and the counts it held go back (the reads running are counted
     /// until they finish, [`Lanes::finish`]).
     ///
-    /// Returns the queue's commands, to be dropped after the scheduler's
-    /// lock is let go: dropping them takes the commands lock, which must
-    /// never be taken here (the lock order on [`Unsubmitted`]).
-    fn closed(&mut self, id: u64) -> Option<Arc<Unsubmitted>> {
+    /// Returns the queue's unsubmitted handle and any submitted-but-unstarted
+    /// mip destinations so the caller can notify `mips::landed(false)` after
+    /// dropping the scheduler lock.
+    fn closed(&mut self, id: u64) -> Option<(Arc<Unsubmitted>, Vec<Destination>)> {
         let lane = self.lanes.get_mut(&id)?;
         lane.closed = true;
         // Nothing more is enqueued from here on.
         lane.unsubmitted.closed.store(true, Ordering::Release);
         let cleared = lane.reads.len();
+        let mut dropped_mips = Vec::new();
         let mut ranges = ranges(&self.destinations);
-        for (_, r, _, _) in lane.reads.drain(..) {
+        for (_, r, _, into) in lane.reads.drain(..) {
             ranges.remove(r.address_destination());
+            if let Some(into) = into {
+                dropped_mips.push(into);
+            }
         }
         drop(ranges);
         lane.statuses.clear(); // releases their arrays (atomic counts, no lock)
@@ -1195,7 +1200,7 @@ impl Lanes {
             .in_flight
             .store(lane.running.len(), Ordering::Relaxed);
         self.pending = self.pending.saturating_sub(cleared);
-        Some(Arc::clone(&lane.unsubmitted))
+        Some((Arc::clone(&lane.unsubmitted), dropped_mips))
     }
 }
 
@@ -1247,6 +1252,21 @@ fn staging_bytes(request: &Request) -> u64 {
         + u64::from(two_stages) * u64::from(request.intermediate_size)
 }
 
+/// Notifies `larp_gpu::mips` that an unrun read's transient mip buffer failed
+/// so its buffer and open mip-change counter are released. Must be called
+/// without holding any scheduler, destination, or command locks.
+fn drop_unrun(command: Command) {
+    if let Command::Read(_, Some(into)) = command {
+        larp_gpu::mips::landed(into, false);
+    }
+}
+
+fn drop_unrun_all(commands: Vec<Command>) {
+    for command in commands {
+        drop_unrun(command);
+    }
+}
+
 /// Ends a queue: what was not started is dropped, and this waits for the
 /// reads already running (they write title memory).
 ///
@@ -1258,7 +1278,7 @@ fn close_lane(id: u64) {
         return;
     };
     let mut lanes = scheduler.lock();
-    let Some(shared) = lanes.closed(id) else {
+    let Some((shared, mut dropped_mips)) = lanes.closed(id) else {
         return;
     };
     drop(lanes);
@@ -1275,7 +1295,14 @@ fn close_lane(id: u64) {
             }
         }
     }
-    drop(commands);
+    for command in commands {
+        if let Command::Read(_, Some(into)) = command {
+            dropped_mips.push(into);
+        }
+    }
+    for into in dropped_mips {
+        larp_gpu::mips::landed(into, false);
+    }
     let mut lanes = scheduler.lock();
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes.finished_waiters += 1;
@@ -1451,28 +1478,30 @@ fn queue(this: QueueRef, command: Command) {
     // for the workers). Indexing before the push is what keeps a submit that
     // drains in between honest: it can only unindex a range that is there.
     let Some(scheduler) = scheduler() else {
+        drop_unrun(command);
         return;
     };
     if let Some(dest) = dest {
         ranges(&scheduler.destinations).add(Some(dest));
     }
-    let enqueued = match try_enqueue(shared, command) {
-        Room::Open => true,
-        Room::Closed => false, // dropped (a status releases its array)
-        Room::Full(command) => wait_for_room(scheduler, id, shared, command).is_some(),
+    let rejected = match try_enqueue(shared, command) {
+        Room::Open => None,
+        Room::Closed(command) => Some(command),
+        Room::Full(command) => wait_for_room(scheduler, id, shared, command).err(),
     };
-    if !enqueued {
+    if let Some(rejected) = rejected {
         // Nothing will run it, so nothing will land: not in flight.
         if let Some(dest) = dest {
             ranges(&scheduler.destinations).remove(Some(dest));
         }
+        drop_unrun(rejected);
     }
 }
 
 /// The slow path of [`queue`]: waits for the queue to have room, submitting
 /// itself when nothing but its own unsubmitted commands fill it (they are
-/// what could free one). `Some(())`: the command is enqueued; `None`: the
-/// queue closed.
+/// what could free one). `Ok(())`: the command is enqueued; `Err(command)`:
+/// the queue closed (caller must unindex and drop outside locks).
 ///
 /// Neither lock is held while the other is taken (the lock order on
 /// [`Unsubmitted`]), and the decision to wait is made under the same lock as
@@ -1482,12 +1511,12 @@ fn wait_for_room(
     id: u64,
     shared: &Unsubmitted,
     mut command: Command,
-) -> Option<()> {
+) -> Result<(), Command> {
     loop {
         let drain = {
             let mut lanes = scheduler.lock();
             let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
-                return None; // closed: dropped (a status releases its array)
+                return Err(command); // closed: caller drops outside locks
             };
             // Read without the commands lock: `queued` is the list's length
             // and `in_flight` its submitted entries.
@@ -1522,19 +1551,20 @@ fn wait_for_room(
                     commands = commands.len(),
                     "dstorage: a queue full of commands that are not submitted submits itself"
                 );
-                let reads = {
+                let (reads, dropped) = {
                     let mut lanes = scheduler.lock();
                     lanes.submit(id, commands, true)
                 };
                 drop(_submitting);
+                drop_unrun_all(dropped);
                 wake_workers(scheduler, reads);
             }
             continue;
         }
         // Room, as of the check above: the fast path first.
         match try_enqueue(shared, command) {
-            Room::Open => return Some(()),
-            Room::Closed => return None,
+            Room::Open => return Ok(()),
+            Room::Closed(returned) => return Err(returned),
             Room::Full(returned) => command = returned,
         }
     }
@@ -1550,14 +1580,17 @@ extern "system" fn submit(this: QueueRef) {
     let _submitting = queue.commands.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
     let commands = take_commands(&queue.commands);
     let Some(scheduler) = scheduler() else {
+        drop(_submitting);
+        drop_unrun_all(commands);
         return;
     };
     tracing::trace!(commands = commands.len(), "dstorage: submit");
-    let reads = {
+    let (reads, dropped) = {
         let mut lanes = scheduler.lock();
         lanes.submit(id, commands, false)
     };
     drop(_submitting);
+    drop_unrun_all(dropped);
     wake_workers(scheduler, reads);
 }
 
@@ -2417,7 +2450,9 @@ mod queue_tests {
     fn submitted(lanes: &mut Lanes, id: u64) -> usize {
         let shared = Arc::clone(&lanes.lanes[&id].unsubmitted);
         let commands = take_commands(&shared);
-        lanes.submit(id, commands, false)
+        let (reads, dropped) = lanes.submit(id, commands, false);
+        drop_unrun_all(dropped);
+        reads
     }
 
     /// `pending` is kept as commands are submitted, finish and are cleared by
@@ -2736,5 +2771,144 @@ mod queue_tests {
         assert!(!destination_in_flight(at, 32));
         release(a);
         release(b);
+    }
+
+    fn mip_handle_with_buffer(len: u64) -> (u64, *mut u8) {
+        let handle = larp_gpu::mips::hand_out(&larp_gpu::mips::Range {
+            kind: larp_gpu::mips::Kind::Whole,
+            texinfo: 0x1000,
+            class: 0,
+            desc: [0; 14],
+            first: 0,
+            size: len,
+            cpu_read: true,
+            shifted: false,
+            content: None,
+        });
+        let ptr = larp_gpu::mips::read_into(handle, 0, len);
+        larp_gpu::mips::issued(handle);
+        assert!(larp_gpu::mips::reads_pending(handle));
+        assert!(matches!(
+            larp_gpu::mips::destination(ptr as usize, len as usize),
+            Destination::Buffer(_)
+        ));
+        (handle, ptr)
+    }
+
+    #[test]
+    fn close_lane_releases_unsubmitted_mip_destinations() {
+        let q = queue_for_test();
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        let req = Request {
+            options: MEMORY_SOURCE,
+            destination: ptr.cast(),
+            _page_offset: 0,
+            destination_size: 64,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size: 64,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        enqueue_request(q, &req);
+        close(q);
+
+        assert!(
+            !larp_gpu::mips::reads_pending(handle),
+            "closing a queue with an unsubmitted mip read must land it failed"
+        );
+        assert!(
+            matches!(larp_gpu::mips::destination(ptr as usize, 64), Destination::Title),
+            "transient mip buffer must be removed after unsubmitted read is dropped"
+        );
+        larp_gpu::mips::release(handle);
+        release(q);
+    }
+
+    #[test]
+    fn close_lane_releases_submitted_unstarted_mip_destinations() {
+        let q = queue_for_test();
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        let scheduler = scheduler().unwrap();
+
+        let source_size = {
+            let mut lanes = scheduler.lock();
+            lanes.staged += 1;
+            u32::try_from(lanes.staging.max(1)).unwrap_or(u32::MAX)
+        };
+
+        let req = Request {
+            options: 0,
+            destination: ptr.cast(),
+            _page_offset: 0,
+            destination_size: 64,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        enqueue_request(q, &req);
+        {
+            // SAFETY: test holds `q` until `release(q)`.
+            let q_state = unsafe { &(*q).state };
+            let commands = take_commands(&q_state.commands);
+            let mut lanes = scheduler.lock();
+            let (_, dropped) = lanes.submit(q_state.id, commands, false);
+            assert!(dropped.is_empty());
+            assert_eq!(lanes.lanes[&q_state.id].reads.len(), 1);
+        }
+
+        close(q);
+        {
+            let mut lanes = scheduler.lock();
+            lanes.staged -= 1;
+            scheduler.work.notify_all();
+        }
+
+        assert!(
+            !larp_gpu::mips::reads_pending(handle),
+            "closing a queue with a submitted unstarted mip read must land it failed"
+        );
+        assert!(
+            matches!(larp_gpu::mips::destination(ptr as usize, 64), Destination::Title),
+            "transient mip buffer must be removed after queued read is dropped"
+        );
+        larp_gpu::mips::release(handle);
+        release(q);
+    }
+
+    #[test]
+    fn enqueue_on_closed_queue_releases_mip_destination() {
+        let q = queue_for_test();
+        close(q);
+
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        let req = Request {
+            options: MEMORY_SOURCE,
+            destination: ptr.cast(),
+            _page_offset: 0,
+            destination_size: 64,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size: 64,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        enqueue_request(q, &req);
+
+        assert!(
+            !larp_gpu::mips::reads_pending(handle),
+            "enqueueing onto an already-closed queue must land the mip destination failed"
+        );
+        assert!(
+            matches!(larp_gpu::mips::destination(ptr as usize, 64), Destination::Title),
+            "transient mip buffer must be removed when enqueue drops a read on a closed queue"
+        );
+        larp_gpu::mips::release(handle);
+        release(q);
     }
 }
