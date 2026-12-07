@@ -2498,7 +2498,7 @@ mod tests {
 
     #[test]
     fn reset_text_leaves_walk_to_the_environment() {
-        assert!(!parse_ini_text(&default_controls_ini_text(false)).contains_key("walk"));
+        assert!(!parse_ini_text(&default_controls_ini_text()).contains_key("walk"));
     }
 
     #[test]
