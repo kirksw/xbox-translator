@@ -973,7 +973,7 @@ fn complete_with_context(
 fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
     struct CompletionPayload {
         block: *mut AsyncBlock,
-        routine: AsyncCallback,
+        routine: extern "system" fn(*mut AsyncBlock),
     }
     extern "system" fn complete(payload: *mut c_void, _canceled: bool) {
         // SAFETY: `payload` was allocated via `Box::into_raw` below and is

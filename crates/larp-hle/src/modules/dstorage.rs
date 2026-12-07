@@ -2483,7 +2483,7 @@ mod queue_tests {
         read(&mut lanes, 0, 0, 16);
         submitted(&mut lanes, 0);
         assert_eq!(lanes.pending, 2);
-        let shared = lanes.closed(0).expect("a lane");
+        let (shared, _) = lanes.closed(0).expect("a lane");
         assert_eq!(lanes.pending, 1, "-cleared reads on close");
         assert!(
             shared.closed.load(Ordering::Acquire),
