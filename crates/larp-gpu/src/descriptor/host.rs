@@ -382,9 +382,10 @@ impl HeapPass {
 
 impl Drop for HostHeap {
     fn drop(&mut self) {
-        // What the heap buffer views pass kept of this heap's slots (and
-        // the host copies it holds) goes with it.
+        // What the heap buffer views pass and the memory HeapRun cache kept
+        // of this heap's slots (and the host copies they hold) goes with it.
         crate::draw::forget_heap_picks(self.id);
+        crate::memory::forget_heap(self);
     }
 }
 

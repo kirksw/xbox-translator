@@ -502,6 +502,16 @@ static DIRECTORY_ON_CARD: std::sync::atomic::AtomicU8 = std::sync::atomic::Atomi
 
 /// Whether the directory of title memory by address is in the PC's memory
 /// (diagnostics; `None` before it is made).
+/// Drops the per-heap run record when a title descriptor heap's `HostHeap`
+/// is destroyed (`HostHeap::drop`). Rare enough that the lock is fine even
+/// when `MEMORY` was never made.
+pub(crate) fn forget_heap(host: &HostHeap) {
+    let gone = memory()
+        .as_mut()
+        .and_then(|m| m.heaps.remove(&(std::ptr::from_ref(host) as usize)));
+    drop(gone);
+}
+
 #[cfg(feature = "diagnostics")]
 pub(crate) fn directory_in_pc() -> Option<bool> {
     match DIRECTORY_ON_CARD.load(std::sync::atomic::Ordering::Relaxed) {

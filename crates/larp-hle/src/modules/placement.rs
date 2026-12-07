@@ -172,12 +172,56 @@ fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
     Ok(found)
 }
 
+/// The processors under the largest L3 cache(s), restricted to the fastest core class.
+///
+/// On symmetric multi-CCD CPUs, equally sized L3 domains would otherwise be
+/// unioned and disable `fast` placement. When multiple equal-largest domains
+/// exist, intersect each candidate with `fast & allowed` before ordering and
+/// pick the lowest-numbered domain that can provide all console processors;
+/// otherwise preserve the union.
+fn largest_cache_mask(caches: &[(u64, u64)], fast: u64, allowed: u64) -> u64 {
+    let largest = caches
+        .iter()
+        .filter(|(_, mask)| *mask & fast != 0)
+        .map(|(size, _)| *size)
+        .max();
+    let Some(largest) = largest else {
+        return 0;
+    };
+    let mut raw_masks: Vec<u64> = caches
+        .iter()
+        .filter(|(size, mask)| *size == largest && *mask & fast != 0)
+        .map(|(_, mask)| *mask & fast)
+        .collect();
+    raw_masks.sort_unstable();
+    raw_masks.dedup();
+    if raw_masks.len() > 1 {
+        let mut allowed_masks: Vec<u64> = raw_masks
+            .iter()
+            .map(|&mask| mask & allowed)
+            .filter(|&mask| mask != 0)
+            .collect();
+        allowed_masks.sort_unstable();
+        allowed_masks.dedup();
+        allowed_masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
+        if let Some(mask) = allowed_masks
+            .iter()
+            .copied()
+            .find(|mask| mask.count_ones() >= CONSOLE_PROCESSORS as u32)
+        {
+            return mask;
+        }
+        return allowed_masks.into_iter().fold(0, |all, mask| all | mask);
+    }
+    raw_masks.into_iter().fold(0, |all, mask| all | mask)
+}
+
 /// The host's better cores, as a mask of their processors: of its cores of
-/// the fastest class, those under the largest third-level cache where the
-/// sizes of those caches differ (a processor with the stacked cache on one
-/// half of its cores), else all of that class. `None` where the host does
-/// not describe its cores or has several processor groups.
-fn better() -> Option<u64> {
+/// the fastest class, those under the largest third-level cache where cache
+/// sizes differ, or one sufficiently large allowed domain when equal-sized L3
+/// caches span multiple CCDs; otherwise all of that class. `None` where the
+/// host does not describe its cores or has several processor groups.
+fn better(allowed: u64) -> Option<u64> {
     /// A cache's entry: its level at 8, its size at 12, its processors'
     /// mask at 40 and their group at 48.
     const ENTRY: usize = 56;
@@ -192,8 +236,7 @@ fn better() -> Option<u64> {
         .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
         .filter(|cache| cache.1 & fast != 0)
         .collect();
-    let largest = caches.iter().map(|cache| cache.0).max();
-    let under = caches.iter().filter(|cache| Some(cache.0) == largest).fold(0, |all, cache| all | cache.1);
+    let under = largest_cache_mask(&caches, fast, allowed);
     Some(if under & fast != 0 { under & fast } else { fast })
 }
 
@@ -266,7 +309,7 @@ fn chosen() -> Option<usize> {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return None;
     }
-    let Some(better) = better() else {
+    let Some(better) = better(allowed as u64) else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return None;
     };
@@ -566,5 +609,104 @@ mod hybrid_cutoff_tests {
 
         // Uniform CPU (wanted == allowed): never binds.
         assert!(!should_bind_better(mask_16, mask_16, true));
+    }
+
+    #[test]
+    fn symmetric_l3_domains_choose_one_console_sized_domain() {
+        let first = 0xffff;
+        let second = 0xffff_0000;
+        assert_eq!(
+            largest_cache_mask(&[(32, second), (32, first)], first | second, u64::MAX),
+            first
+        );
+    }
+
+    #[test]
+    fn symmetric_l3_domains_smaller_than_console_keep_the_union() {
+        let first = 0x0fff;
+        let second = 0x0fff_0000;
+        assert_eq!(
+            largest_cache_mask(&[(32, first), (32, second)], first | second, u64::MAX),
+            first | second
+        );
+    }
+
+    #[test]
+    fn symmetric_l3_tie_uses_the_exact_console_processor_threshold() {
+        let fourteen = (1u64 << CONSOLE_PROCESSORS) - 1;
+        let second_fourteen = fourteen << 16;
+        assert_eq!(
+            largest_cache_mask(
+                &[(32, second_fourteen), (32, fourteen)],
+                fourteen | second_fourteen,
+                u64::MAX,
+            ),
+            fourteen
+        );
+
+        let thirteen = (1u64 << (CONSOLE_PROCESSORS - 1)) - 1;
+        let second_thirteen = thirteen << 16;
+        assert_eq!(
+            largest_cache_mask(
+                &[(32, second_thirteen), (32, thirteen)],
+                thirteen | second_thirteen,
+                u64::MAX,
+            ),
+            thirteen | second_thirteen
+        );
+    }
+
+    #[test]
+    fn symmetric_l3_tie_respects_restricted_process_affinity() {
+        let first = 0x0000_ffff;
+        let second = 0xffff_0000;
+        let allowed = 0xffff_03ff; // 10 bits on first CCD, 16 bits on second CCD
+        assert_eq!(
+            largest_cache_mask(&[(32, first), (32, second)], first | second, allowed),
+            second
+        );
+
+        // Both allowed intersections smaller than 14 -> keep allowed union (no bind).
+        let both_small = 0x03ff_03ff;
+        assert_eq!(
+            largest_cache_mask(&[(32, first), (32, second)], first | second, both_small),
+            both_small
+        );
+    }
+
+    #[test]
+    fn unequal_l3_sizes_keep_the_largest_domain() {
+        let first = 0xffff;
+        let second = 0xffff_0000;
+        assert_eq!(
+            largest_cache_mask(&[(32, first), (96, second)], first | second, u64::MAX),
+            second
+        );
+    }
+
+    #[test]
+    fn a_single_largest_l3_domain_keeps_existing_selection() {
+        let larger_cache = 0x0fff;
+        let smaller_cache = 0xffff_0000;
+        assert_eq!(
+            largest_cache_mask(
+                &[(96, larger_cache), (32, smaller_cache)],
+                larger_cache | smaller_cache,
+                u64::MAX,
+            ),
+            larger_cache
+        );
+    }
+
+    #[test]
+    fn selected_l3_mask_is_limited_to_the_fastest_class() {
+        let first = 0xffff;
+        let fastest = 0x00ff;
+        assert_eq!(largest_cache_mask(&[(96, first)], fastest, u64::MAX), fastest);
+    }
+
+    #[test]
+    fn no_l3_cache_data_returns_an_empty_mask() {
+        assert_eq!(largest_cache_mask(&[], u64::MAX, u64::MAX), 0);
     }
 }

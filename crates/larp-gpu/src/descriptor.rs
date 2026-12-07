@@ -1712,6 +1712,19 @@ fn placed_record(handle: u64, view: View) {
     let [i, generation] = words_for(&view);
     let carried = stage::carry(&view, i, generation);
     write_words(handle, i, generation, Some(carried));
+    // With the padding normalized ([`normalize_placed_desc`]) a view of a
+    // texture placed where one of the same shape was gets the record that
+    // view had, so the slot would be taken for unchanged and keep the old
+    // texture's copy, which the old texture's release then makes null (black
+    // squares until something makes the slot again, seen at load-in). The
+    // title's create always makes the slot, as every create did when the
+    // padding made each record new.
+    if let Some((heap, index)) = shader_slot(handle)
+        && let Some(Some(host)) = heap.host.get()
+    {
+        host.remake(index, handle, host::By::Write);
+        return;
+    }
     if crate::perf_flags::opt_fast_views() {
         mirror_written(handle, u64::from(generation) << 32 | u64::from(i), &view);
     } else {
