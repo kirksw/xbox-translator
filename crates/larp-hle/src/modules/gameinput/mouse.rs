@@ -10,7 +10,9 @@
 //! - While captured, the OS cursor is centre-locked (`ClipCursor` 1×1) so relative
 //!   Raw Input look does not stall at the window edges (#1063)
 //! - On the world map the mouse is let go and drives the map (`crate::mapmouse`:
-//!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes
+//!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes.
+//!   With `LARP_MAP_MOUSE=wheel` it stays captured there (no cursor): the wheel
+//!   zooms and the buttons press what they press in play
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1638,6 +1640,44 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
     }
 }
 
+/// What the open world map does with a window message: whether the mouse is
+/// let go for it (and taken back once the map closes), and whether the
+/// message goes to the map (`crate::mapmouse`) instead of the play handling.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MapRoute {
+    let_go: bool,
+    to_map: bool,
+}
+
+/// [`MapRoute`] of `message` while the map is open. With
+/// `LARP_MAP_MOUSE=wheel` (`wheel_only`) the mouse is never let go and the
+/// map gets the wheel alone: moves, raw input and the buttons stay on the
+/// captured path, as in play.
+#[cfg(windows)]
+fn map_route(wheel_only: bool, message: u32) -> MapRoute {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    if wheel_only {
+        return MapRoute {
+            let_go: false,
+            to_map: message == wm::WM_MOUSEWHEEL,
+        };
+    }
+    let to_map = matches!(
+        message,
+        wm::WM_MOUSEMOVE
+            | wm::WM_LBUTTONDOWN
+            | wm::WM_LBUTTONUP
+            | wm::WM_RBUTTONDOWN
+            | wm::WM_RBUTTONUP
+            | wm::WM_MBUTTONDOWN
+            | wm::WM_MBUTTONUP
+            | wm::WM_XBUTTONDOWN
+            | wm::WM_MOUSEWHEEL
+    );
+    MapRoute { let_go: true, to_map }
+}
+
 #[cfg(windows)]
 pub fn handle_window_message(
     hwnd: windows_sys::Win32::Foundation::HWND,
@@ -1677,22 +1717,12 @@ pub fn handle_window_message(
         crate::mapmouse::is_map_active()
     };
     if on_map {
-        if CAPTURED.load(Ordering::Relaxed) {
+        let route = map_route(crate::mapmouse::wheel_only(), message);
+        if route.let_go && CAPTURED.load(Ordering::Relaxed) {
             set_capture(hwnd, false);
             MAP_RELEASED.store(true, Ordering::Relaxed);
         }
-        if matches!(
-            message,
-            wm::WM_MOUSEMOVE
-                | wm::WM_LBUTTONDOWN
-                | wm::WM_LBUTTONUP
-                | wm::WM_RBUTTONDOWN
-                | wm::WM_RBUTTONUP
-                | wm::WM_MBUTTONDOWN
-                | wm::WM_MBUTTONUP
-                | wm::WM_XBUTTONDOWN
-                | wm::WM_MOUSEWHEEL
-        ) {
+        if route.to_map {
             crate::mapmouse::on_message(hwnd, message, wparam, lparam);
             return false;
         }
@@ -2198,6 +2228,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // holding `right_stick_mouse` (Alt) for minigames it stays here.
     let (mut rx, mut ry) = if !rs_mouse_held && crate::mousehook::camera_live() {
         (0.0, 0.0)
+    } else if crate::mapmouse::wheel_only() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
+        // On the map with `LARP_MAP_MOUSE=wheel` the mouse moves nothing.
+        (0.0, 0.0)
     } else {
         smooth_mouse_stick(dx, dy, sens, INVERT_Y.load(Ordering::Relaxed))
     };
@@ -2402,6 +2435,41 @@ mod tests {
     fn ads_sensitivity_scales_only_while_aiming_armed() {
         assert!((effective_look_sensitivity(0.8, 0.5, false) - 0.8).abs() < 1e-6);
         assert!((effective_look_sensitivity(0.8, 0.5, true) - 0.4).abs() < 1e-6);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_the_map_the_wheel_mode_keeps_the_mouse_and_gives_the_map_the_wheel_alone() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        let buttons = [
+            wm::WM_LBUTTONDOWN,
+            wm::WM_LBUTTONUP,
+            wm::WM_RBUTTONDOWN,
+            wm::WM_RBUTTONUP,
+            wm::WM_MBUTTONDOWN,
+            wm::WM_MBUTTONUP,
+            wm::WM_XBUTTONDOWN,
+            wm::WM_XBUTTONUP,
+        ];
+        // `LARP_MAP_MOUSE=wheel`: the wheel goes to the map and only there
+        // (the play handling, which makes D-pad presses of it, never sees it).
+        assert_eq!(map_route(true, wm::WM_MOUSEWHEEL), MapRoute { let_go: false, to_map: true });
+        // Moves, raw input, the buttons and the focus stay on the captured
+        // path, as in play. The mouse is never let go, so nothing is taken
+        // back when the map closes.
+        for m in [wm::WM_MOUSEMOVE, wm::WM_INPUT, wm::WM_KILLFOCUS, wm::WM_SETFOCUS, wm::WM_ACTIVATE]
+            .into_iter()
+            .chain(buttons)
+        {
+            assert_eq!(map_route(true, m), MapRoute { let_go: false, to_map: false }, "message {m:#x}");
+        }
+        // The full map mouse, as before: let go, and the map takes the moves,
+        // the buttons (not an X button's up) and the wheel.
+        for m in [wm::WM_MOUSEMOVE, wm::WM_MOUSEWHEEL].into_iter().chain(buttons) {
+            let to_map = m != wm::WM_XBUTTONUP;
+            assert_eq!(map_route(false, m), MapRoute { let_go: true, to_map }, "message {m:#x}");
+        }
+        assert_eq!(map_route(false, wm::WM_INPUT), MapRoute { let_go: true, to_map: false });
     }
 
     #[test]
