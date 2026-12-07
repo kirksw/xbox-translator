@@ -805,14 +805,18 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         if !is_view(start, end) {
             return None;
         }
-        install();
+        if !install() {
+            return None;
+        }
         g = guards();
         in_views = g.views.contains(&first);
     } else if !HANDLER_INSTALLED.load(Ordering::Acquire) {
         // Never invoke AddVectoredExceptionHandler while holding GUARDS
         // (on_write acquires GUARDS inside RtlDispatchException).
         drop(g);
-        install();
+        if !install() {
+            return None;
+        }
         g = guards();
         in_views = g.views.contains(&first);
     }
@@ -1805,7 +1809,7 @@ static HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
-fn install() {
+fn install() -> bool {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
@@ -1867,9 +1871,13 @@ fn install() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     // SAFETY: the handler only touches our guard state and protections.
     ONCE.call_once(|| unsafe {
-        AddVectoredExceptionHandler(1, Some(on_write));
-        HANDLER_INSTALLED.store(true, Ordering::Release);
+        let registered = !AddVectoredExceptionHandler(1, Some(on_write)).is_null();
+        HANDLER_INSTALLED.store(registered, Ordering::Release);
+        if !registered {
+            tracing::warn!("guards: AddVectoredExceptionHandler failed; leaving view memory unguarded");
+        }
     });
+    HANDLER_INSTALLED.load(Ordering::Acquire)
 }
 
 /// Diagnostics, with `crate::writers::observing`: blocks of write-watched

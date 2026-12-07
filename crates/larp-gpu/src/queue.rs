@@ -1457,10 +1457,22 @@ fn blinks(frame: u64, resource: This, shown: Option<bool>) {
 
 /// Suspend (0xb8 in newer queues): the title calls it on its way to being
 /// suspended (window closed, `larp_hle::modules::lifecycle`), at
-/// title+0x24900a5. Drains `larp-submit` and settles host flights so the
-/// queue is idle; arguments are not read.
-extern "system" fn suspend(_: This) -> HRESULT {
+/// title+0x24900a5. Drains `larp-submit`, settles host flights, flushes any
+/// pre-suspend held work on this queue (settling natural waits first), and
+/// settles the resulting flights so the queue is idle on return.
+extern "system" fn suspend(this: This) -> HRESULT {
     crate::host::settle_for_suspend();
+    if !this.is_null() {
+        release_held(false, Releaser::Fence);
+        let has_held = !lock(&queue(this).held).is_empty();
+        if has_held {
+            let target = this as usize;
+            let _releasing = lock(&RELEASING);
+            drain_held_where(&|q| q == target);
+            drop(_releasing);
+            crate::host::settle_for_suspend();
+        }
+    }
     S_OK
 }
 

@@ -845,7 +845,11 @@ fn host_ram_ok_for(avail: Option<u64>, floor_mb: u64) -> bool {
 /// where a copy is *optional* (a card-side shadow copy): paths that
 /// return host memory (uploads) are never gated on it.
 pub(crate) fn host_ram_ok() -> bool {
-    host_ram_ok_for(available_physical_ram(), host_ram_floor_mb())
+    let floor = host_ram_floor_mb();
+    if floor == 0 {
+        return true;
+    }
+    host_ram_ok_for(available_physical_ram(), floor)
 }
 
 #[cfg(test)]

@@ -65,10 +65,13 @@ impl Mode {
 }
 
 /// A title callback and its context (addresses, so tasks can cross threads).
+/// `async_complete` distinguishes an `XAsyncComplete` callback (`fn(*mut AsyncBlock)`)
+/// stored inline so dropping an undispatched manual-port task never leaks.
 #[derive(Clone, Copy)]
 struct Task {
     context: usize,
     callback: usize,
+    async_complete: bool,
 }
 
 impl Task {
@@ -76,13 +79,28 @@ impl Task {
         Task {
             context: context as usize,
             callback: callback as usize,
+            async_complete: false,
+        }
+    }
+
+    fn async_complete(block: *mut AsyncBlock, routine: extern "system" fn(*mut AsyncBlock)) -> Task {
+        Task {
+            context: block as usize,
+            callback: routine as usize,
+            async_complete: true,
         }
     }
 
     fn run(self, canceled: bool) {
-        // SAFETY: built from a `Callback` in `new`.
-        let callback: Callback = unsafe { std::mem::transmute(self.callback) };
-        callback(self.context as *mut c_void, canceled);
+        if self.async_complete {
+            // SAFETY: built from `extern "system" fn(*mut AsyncBlock)` in `async_complete`.
+            let routine: extern "system" fn(*mut AsyncBlock) = unsafe { std::mem::transmute(self.callback) };
+            routine(self.context as *mut AsyncBlock);
+        } else {
+            // SAFETY: built from a `Callback` in `new`.
+            let callback: Callback = unsafe { std::mem::transmute(self.callback) };
+            callback(self.context as *mut c_void, canceled);
+        }
     }
 }
 
@@ -185,6 +203,7 @@ impl QueueAccounting {
         std::thread::spawn(move || {
             larp_tracy::thread_name("xasync: terminated callback");
             super::placement::title_thread();
+            let _frame = ActiveQueueFrameGuard::enter(&guard.0, true);
             let _guard = guard;
             for callback in callbacks {
                 callback.run();
@@ -204,8 +223,10 @@ impl Drop for WorkGuard {
         let dispatch = {
             let mut term = lock(&self.0.term);
             term.outstanding -= 1;
-            if term.outstanding == 0 {
+            if term.terminated {
                 self.0.term_cv.notify_all();
+            }
+            if term.outstanding == 0 {
                 self.0.take_ready_termination_callbacks(&mut term)
             } else {
                 None
@@ -225,7 +246,7 @@ impl Drop for RunningCallbackGuard {
     fn drop(&mut self) {
         let mut term = lock(&self.0.term);
         term.running_callbacks -= 1;
-        if term.running_callbacks == 0 {
+        if term.terminated || term.running_callbacks == 0 {
             self.0.term_cv.notify_all();
         }
     }
@@ -239,27 +260,55 @@ struct ScheduledTask {
 }
 
 thread_local! {
-    /// Active `(accounting_ptr, is_term_callback)` frames currently executing
-    /// on this thread, used by `XTaskQueueTerminate(wait=true)` to avoid
-    /// self-deadlock if a callback synchronously terminates its own queue.
-    static ACTIVE_QUEUE_FRAMES: std::cell::RefCell<Vec<(usize, bool)>> =
+    /// Active `(accounting_ptr, work_count, is_term_callback)` frames currently
+    /// executing on this thread (including any local canceled-task drain batch),
+    /// used by `XTaskQueueTerminate(wait=true)` to avoid self-deadlock.
+    static ACTIVE_QUEUE_FRAMES: std::cell::RefCell<Vec<(usize, usize, bool)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-struct ActiveQueueFrameGuard;
+struct ActiveQueueFrameGuard {
+    idx: usize,
+}
 
 impl ActiveQueueFrameGuard {
     fn enter(accounting: &Arc<QueueAccounting>, is_term_callback: bool) -> Self {
         let ptr = Arc::as_ptr(accounting) as usize;
-        ACTIVE_QUEUE_FRAMES.with(|frames| frames.borrow_mut().push((ptr, is_term_callback)));
-        Self
+        let work = usize::from(!is_term_callback);
+        let idx = ACTIVE_QUEUE_FRAMES.with(|frames| {
+            let mut frames = frames.borrow_mut();
+            let idx = frames.len();
+            frames.push((ptr, work, is_term_callback));
+            idx
+        });
+        Self { idx }
+    }
+
+    fn enter_batch(accounting: &Arc<QueueAccounting>, remaining: usize) -> Self {
+        let ptr = Arc::as_ptr(accounting) as usize;
+        let idx = ACTIVE_QUEUE_FRAMES.with(|frames| {
+            let mut frames = frames.borrow_mut();
+            let idx = frames.len();
+            frames.push((ptr, remaining, false));
+            idx
+        });
+        Self { idx }
+    }
+
+    fn consume_one(&self) {
+        ACTIVE_QUEUE_FRAMES.with(|frames| {
+            let mut frames = frames.borrow_mut();
+            if let Some(entry) = frames.get_mut(self.idx) {
+                entry.1 = entry.1.saturating_sub(1);
+            }
+        });
     }
 }
 
 impl Drop for ActiveQueueFrameGuard {
     fn drop(&mut self) {
         ACTIVE_QUEUE_FRAMES.with(|frames| {
-            frames.borrow_mut().pop();
+            frames.borrow_mut().truncate(self.idx);
         });
     }
 }
@@ -270,12 +319,12 @@ fn self_active_counts(accounting: &Arc<QueueAccounting>) -> (usize, usize) {
         let frames = frames.borrow();
         let mut work = 0usize;
         let mut term = 0usize;
-        for &(p, is_term) in frames.iter() {
+        for &(p, w, is_term) in frames.iter() {
             if p == ptr {
                 if is_term {
                     term += 1;
                 } else {
-                    work += 1;
+                    work += w;
                 }
             }
         }
@@ -720,10 +769,13 @@ pub fn XTaskQueueTerminate(
     let pending = queue.drain_pending_tasks();
     if !wait {
         if !pending.is_empty() {
+            let batch_accounting = Arc::clone(&accounting);
             std::thread::spawn(move || {
                 larp_tracy::thread_name("xasync: cancel pending");
                 super::placement::title_thread();
+                let batch = ActiveQueueFrameGuard::enter_batch(&batch_accounting, pending.len());
                 for task in pending {
+                    batch.consume_one();
                     task.run(true);
                 }
             });
@@ -732,11 +784,16 @@ pub fn XTaskQueueTerminate(
         return S_OK;
     }
 
-    for task in pending {
-        task.run(true);
+    {
+        let batch = ActiveQueueFrameGuard::enter_batch(&accounting, pending.len());
+        for task in pending {
+            batch.consume_one();
+            task.run(true);
+        }
     }
     accounting.dispatch_pending_termination_callbacks();
     let (self_work, self_term) = self_active_counts(&accounting);
+    let reentrant = self_work > 0 || self_term > 0;
     let sync_cb = {
         let term = lock(&accounting.term);
         let mut term = accounting
@@ -744,7 +801,7 @@ pub fn XTaskQueueTerminate(
             .wait_while(term, |t| {
                 t.outstanding > self_work
                     || t.running_callbacks > self_term
-                    || !t.pending_callbacks.is_empty()
+                    || (!reentrant && !t.pending_callbacks.is_empty())
             })
             .unwrap_or_else(|e| e.into_inner());
         term_cb.map(|cb| {
@@ -971,16 +1028,6 @@ fn complete_with_context(
 }
 
 fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
-    struct CompletionPayload {
-        block: *mut AsyncBlock,
-        routine: extern "system" fn(*mut AsyncBlock),
-    }
-    extern "system" fn complete(payload: *mut c_void, _canceled: bool) {
-        // SAFETY: `payload` was allocated via `Box::into_raw` below and is
-        // delivered exactly once (either on the completion queue or inline).
-        let payload = unsafe { Box::from_raw(payload.cast::<CompletionPayload>()) };
-        (payload.routine)(payload.block);
-    }
     if result == E_PENDING {
         return;
     }
@@ -991,11 +1038,12 @@ fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, requi
         }
         state.completing = true;
     }
-    // Read before publishing: once the status is set, the title may free
-    // the block.
+    // Read and retain queue before publishing: once the status is set, the
+    // title may free the block or release its last queue handle.
     // SAFETY: a block in flight is valid; status stays `E_PENDING` until
     // published below.
     let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
+    let completion_queue = routine.and_then(|_| queue(handle));
     let (status, size) = words(block);
     let release_now = result < 0 || required_size == 0;
     if release_now {
@@ -1026,9 +1074,8 @@ fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, requi
         call.finished.notify_all();
     }
     if let Some(routine) = routine {
-        let payload = Box::into_raw(Box::new(CompletionPayload { block, routine }));
-        let task = Task::new(payload.cast(), complete);
-        match queue(handle) {
+        let task = Task::async_complete(block, routine);
+        match completion_queue {
             Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
             _ => task.run(true),
         }
@@ -1083,20 +1130,22 @@ pub fn XAsyncGetResult(
     if block.is_null() {
         return E_INVALIDARG;
     }
-    let hr = status(block);
-    let size = words(block).1.load(Ordering::Acquire);
-    if hr < 0 || size == 0 {
-        if hr >= 0 && !used.is_null() {
-            // SAFETY: checked non-null.
-            unsafe { used.write(0) };
-        }
-        return hr;
-    }
-    // Validate and remove atomically so two concurrent callers cannot race
-    // `OP_GET_RESULT` against `OP_CLEANUP`, while leaving the call intact on
+    // Read status/size and validate identity+buffer atomically under `CALLS`
+    // so a concurrent reuse of `block` cannot pair an older call's size with
+    // a replacement call's provider, while leaving the call intact on
     // retriable validation errors (`E_INVALIDARG`, `E_NOT_SUFFICIENT_BUFFER`).
-    let call = {
+    let (call, size) = {
         let mut calls = lock(&CALLS);
+        let hr = status(block);
+        let size = words(block).1.load(Ordering::Acquire);
+        if hr < 0 || size == 0 {
+            drop(calls);
+            if hr >= 0 && !used.is_null() {
+                // SAFETY: checked non-null.
+                unsafe { used.write(0) };
+            }
+            return hr;
+        }
         let Some(call) = calls.get(&(block as usize)) else {
             return E_ILLEGAL_METHOD_CALL;
         };
@@ -1106,7 +1155,7 @@ pub fn XAsyncGetResult(
         if buffer_size < size || buffer.is_null() {
             return E_NOT_SUFFICIENT_BUFFER;
         }
-        calls.remove(&(block as usize)).expect("checked present")
+        (calls.remove(&(block as usize)).expect("checked present"), size)
     };
     let hr = call.provider(OP_GET_RESULT, block, buffer_size, buffer);
     if !used.is_null() {
