@@ -9,7 +9,7 @@
 //! UI focus target directly so pause/shop/frontend menus support hovering,
 //! clicking (LMB = A, RMB = B), and wheel scrolling (D-Pad Up/Down).
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 use crate::modules::gameinput::mouse;
 
+/// The first 16 hex digits of build 1.0.2.1's BLAKE3 hash.
+const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
 const PREFERRED: usize = 0x1_4000_0000;
 
 // UI / Frontend / Pause / HUD globals (v1.0.2.1, base `0x140000000`).
@@ -70,6 +72,17 @@ static CURSOR_NX_BITS: AtomicU32 = AtomicU32::new(HALF_F32_BITS);
 static CURSOR_NY_BITS: AtomicU32 = AtomicU32::new(HALF_F32_BITS);
 static MENU_HOVER_SEQ: AtomicU64 = AtomicU64::new(0);
 static MENU_HOVER_CONSUMED_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Published on the title's UI thread (`ui_screens_before`) where `UI_HUD_MGR`
+/// and `UI_MODAL_MGR` are known to be live, so input/WndProc threads never
+/// dereference HUD/modal heap pointers concurrently with a title rebuild.
+static HUD_MENU_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HUD_MENU_TICK_US: AtomicU64 = AtomicU64::new(0);
+static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+const HUD_MENU_STALE_US: u64 = 250_000;
+
+fn now_us() -> u64 {
+    START.elapsed().as_micros() as u64 + 1
+}
 
 static WANTED: LazyLock<bool> = LazyLock::new(|| {
     mouse::mnk_enabled() && menu_mouse_enabled_from(std::env::var("LARP_MENU_MOUSE").ok().as_deref())
@@ -269,8 +282,21 @@ pub(crate) fn on_focus_lost() {
 }
 
 /// Active menu mouse button pulses to merge into the MnK pad.
-pub(crate) fn pad() -> MenuPad {
-    if !active() {
+/// Clears any queued/in-flight pulses and pending hover sequence when `menu_active`
+/// is `false` so menu clicks or wheel bursts never escape into gameplay.
+pub(crate) fn pad(menu_active: bool) -> MenuPad {
+    if !active() || !menu_active {
+        let mut ui = lock(&UI);
+        if ui.a_until.is_some()
+            || ui.b_until.is_some()
+            || ui.wheel_active.is_some()
+            || !ui.wheel_queue.is_empty()
+            || ui.wheel_rest != 0
+        {
+            ui.clear();
+        }
+        let seq = MENU_HOVER_SEQ.load(Ordering::Acquire);
+        MENU_HOVER_CONSUMED_SEQ.store(seq, Ordering::Release);
         return MenuPad::default();
     }
     lock(&UI).sample(Instant::now())
@@ -318,9 +344,58 @@ unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -
     false
 }
 
+/// Evaluates the full HUD/modal menu state on the title's UI thread (where
+/// `UI_HUD_MGR` and `UI_MODAL_MGR` are live) and publishes `HUD_MENU_ACTIVE`
+/// for input/WndProc threads.
+unsafe fn refresh_hud_menu_on_ui_thread(base: usize) -> bool {
+    // SAFETY: called on the title's UI thread inside `UI_SCREENS_LOOP`, after
+    // build 1.0.2.1's BLAKE3 hash and prologues matched.
+    let active = unsafe {
+        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
+            || *((base + USER_PAUSE) as *const u8) != 0
+            || *((base + MENU_PAUSE) as *const u8) != 0
+            || *((base + SYS_PAUSE) as *const u8) != 0
+            || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
+        {
+            true
+        } else {
+            let mut found = false;
+            let mut radial_only = false;
+            let mgr = ((base + UI_HUD_MGR) as *const u64).read_unaligned();
+            if ptr_ok(mgr) {
+                let entries = ((mgr + 0x20) as *const u64).read_unaligned();
+                let count = ((mgr + 0x28) as *const u16).read_unaligned() as usize;
+                if (1..=4096).contains(&count) && ptr_ok(entries) {
+                    if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
+                        || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
+                    {
+                        found = true;
+                    } else if hud_comp_visible(base, entries, count, HUD_QUICK_SELECT) {
+                        radial_only = true;
+                    }
+                }
+            }
+            if found {
+                true
+            } else if radial_only {
+                false
+            } else if ((base + EXTRA_PAUSE) as *const u32).read_unaligned() != 0 {
+                true
+            } else {
+                let modal_mgr = ((base + UI_MODAL_MGR) as *const u64).read_unaligned();
+                ptr_ok(modal_mgr) && ((modal_mgr + 0x14) as *const u32).read_unaligned() != 0
+            }
+        }
+    };
+    HUD_MENU_ACTIVE.store(active, Ordering::Release);
+    HUD_MENU_TICK_US.store(now_us(), Ordering::Release);
+    active
+}
+
 /// Returns `true` when the title is on a pause menu, shop menu, frontend UI,
-/// modal UI, or startup screen (and NOT on the F10 overlay, world map, or
-/// weapon/radio radial wheel).
+/// modal UI, or startup screen (and NOT on the F10 overlay or world map).
+/// Safe to call from GameInput poll and WndProc threads: reads only flat
+/// `.data` scalars plus the UI-thread-published `HUD_MENU_ACTIVE` flag.
 pub fn is_menu_active() -> bool {
     if !*WANTED || crate::settings::is_open() || crate::mapmouse::is_map_active() {
         return false;
@@ -329,41 +404,23 @@ pub fn is_menu_active() -> bool {
     if base == 0 {
         return false;
     }
-    // SAFETY: `BASE` is set only after matching v1.0.2.1 prologues; all RVAs
-    // lie within its mapped `.data` section.
+    // SAFETY: `BASE` is set only for verified build 1.0.2.1; these are flat
+    // `.data` scalars with no pointer chasing.
     unsafe {
         if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
             || *((base + USER_PAUSE) as *const u8) != 0
             || *((base + MENU_PAUSE) as *const u8) != 0
             || *((base + SYS_PAUSE) as *const u8) != 0
             || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
+            || ((base + EXTRA_PAUSE) as *const u32).read_unaligned() != 0
         {
             return true;
         }
-        let mgr = ((base + UI_HUD_MGR) as *const u64).read_unaligned();
-        if ptr_ok(mgr) {
-            let entries = ((mgr + 0x20) as *const u64).read_unaligned();
-            let count = ((mgr + 0x28) as *const u16).read_unaligned() as usize;
-            if (1..=4096).contains(&count) && ptr_ok(entries) {
-                if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
-                    || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
-                {
-                    return true;
-                }
-                if hud_comp_visible(base, entries, count, HUD_QUICK_SELECT) {
-                    return false;
-                }
-            }
-        }
-        if ((base + EXTRA_PAUSE) as *const u32).read_unaligned() != 0 {
-            return true;
-        }
-        let modal_mgr = ((base + UI_MODAL_MGR) as *const u64).read_unaligned();
-        if ptr_ok(modal_mgr) && ((modal_mgr + 0x14) as *const u32).read_unaligned() != 0 {
-            return true;
-        }
     }
-    false
+    let last_tick = HUD_MENU_TICK_US.load(Ordering::Acquire);
+    last_tick != 0
+        && now_us().saturating_sub(last_tick) <= HUD_MENU_STALE_US
+        && HUD_MENU_ACTIVE.load(Ordering::Acquire)
 }
 
 #[repr(C, align(16))]
@@ -744,21 +801,21 @@ unsafe fn walk_focus_mgr(
 }
 
 unsafe extern "C" fn ui_screens_before(regs: *mut Regs) {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || !*WANTED {
+        return;
+    }
+    // SAFETY: running on the title's UI thread where HUD/modal tables are live.
+    let menu_open = unsafe { refresh_hud_menu_on_ui_thread(base) };
     if crate::settings::is_open()
-        || !*WANTED
         || crate::mapmouse::is_map_active()
-        || crate::mousehook::is_radial_wheel_active()
-        || !is_menu_active()
+        || !menu_open
     {
         return;
     }
     let Some([nx, ny]) = take_menu_hover_cursor_if_moved() else {
         return;
     };
-    let base = BASE.load(Ordering::Acquire);
-    if base == 0 {
-        return;
-    }
     // SAFETY: `callhook`'s saved volatile registers.
     let regs = unsafe { &*regs };
     let count = (regs.rcx as u32) as usize;
@@ -869,12 +926,20 @@ unsafe extern "C" fn ui_screens_before(regs: *mut Regs) {
 }
 
 /// Installs the native UI menu hover-to-select hook when `LARP_MENU_MOUSE` is
-/// enabled and the mapped image matches build 1.0.2.1's `fwui*` prologues.
+/// enabled and the mapped image matches build 1.0.2.1's BLAKE3 hash and `fwui*`
+/// prologues.
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
-pub unsafe fn install(base: usize) {
+pub unsafe fn install(blake3_hex: &str, base: usize) {
     if !*WANTED {
+        return;
+    }
+    if !blake3_hex.starts_with(BUILD_1_0_2_1) {
+        tracing::info!(
+            hash = &blake3_hex[..blake3_hex.len().min(16)],
+            "menu mouse: unknown build hash (only 1.0.2.1 supported); skipped"
+        );
         return;
     }
     let fwui_ok = bytes(base, FWUI_GET_BOUNDS, FWUI_GET_BOUNDS_PROLOGUE.len())

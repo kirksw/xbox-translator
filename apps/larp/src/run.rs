@@ -247,7 +247,7 @@ pub fn run(
     unsafe { larp_hle::mousehook::install(image.base()) };
     // Native UI menu hover-to-select & click (Darner port, LARP_MENU_MOUSE).
     // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::menumouse::install(image.base()) };
+    unsafe { larp_hle::menumouse::install(&hash, image.base()) };
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };

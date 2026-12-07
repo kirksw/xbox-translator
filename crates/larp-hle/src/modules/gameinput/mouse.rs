@@ -135,10 +135,9 @@ impl AutoCenterMode {
 static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
 /// `keyboard_driving` / `LARP_KEYBOARD_DRIVING` (off by default; `crate::vehicle`).
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
-/// The capture was let go because the world map opened; taken back when it closes.
-static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
-/// The capture was let go because a native title menu opened; taken back when it closes.
-static MENU_RELEASED: AtomicBool = AtomicBool::new(false);
+/// Capture was temporarily released for the world map or a native title menu;
+/// preserved across menu <-> map transitions and resumed when returning to play.
+static RESUME_CAPTURE: AtomicBool = AtomicBool::new(false);
 /// True while the player holds `right_stick_mouse` (default Alt) under
 /// `LARP_MOUSE_CAMERA=direct` to steer the 360-degree Right Stick with the mouse.
 static RIGHT_STICK_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -1595,20 +1594,22 @@ pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
 /// Full-client `ClipCursor` lets the pointer ride the edges and stalls relative
 /// Raw Input deltas; centre-lock matches Darner/FPS relative-mouse behaviour (#1063).
 #[cfg(windows)]
-fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
+fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect, SetCursorPos};
     unsafe {
         let mut rc = RECT::default();
         if GetClientRect(hwnd, &mut rc) == 0 {
-            return;
+            return false;
         }
         let mut center = POINT {
             x: (rc.left + rc.right) / 2,
             y: (rc.top + rc.bottom) / 2,
         };
-        ClientToScreen(hwnd, &mut center);
+        if ClientToScreen(hwnd, &mut center) == 0 {
+            return false;
+        }
         let _ = SetCursorPos(center.x, center.y);
         let clip = RECT {
             left: center.x,
@@ -1616,23 +1617,26 @@ fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
             right: center.x + 1,
             bottom: center.y + 1,
         };
-        ClipCursor(&clip);
+        ClipCursor(&clip) != 0
     }
 }
 
 #[cfg(windows)]
 pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, ShowCursor};
-    let prev = CAPTURED.swap(capture, Ordering::Relaxed);
-    if prev == capture {
+    if CAPTURED.load(Ordering::Relaxed) == capture {
         return;
     }
     unsafe {
         if capture {
-            clip_cursor_to_client_center(hwnd);
+            if !clip_cursor_to_client_center(hwnd) {
+                return;
+            }
+            CAPTURED.store(true, Ordering::Relaxed);
             while ShowCursor(0) >= 0 {}
             tracing::debug!("mouse: captured for camera look (centre-locked)");
         } else {
+            CAPTURED.store(false, Ordering::Relaxed);
             ClipCursor(std::ptr::null());
             while ShowCursor(1) < 0 {}
             MOUSE_BUTTONS.store(0, Ordering::Relaxed);
@@ -1711,7 +1715,7 @@ pub fn handle_window_message(
     };
     let on_map = if message == wm::WM_INPUT
         && CAPTURED.load(Ordering::Relaxed)
-        && !MAP_RELEASED.load(Ordering::Relaxed)
+        && !RESUME_CAPTURE.load(Ordering::Relaxed)
         && hint_fresh
         && !MAP_OPEN_HINT.load(Ordering::Relaxed)
     {
@@ -1720,11 +1724,10 @@ pub fn handle_window_message(
         crate::mapmouse::is_map_active()
     };
     if on_map {
-        MENU_RELEASED.store(false, Ordering::Relaxed);
         let route = map_route(crate::mapmouse::wheel_only(), message);
         if route.let_go && CAPTURED.load(Ordering::Relaxed) {
             set_capture(hwnd, false);
-            MAP_RELEASED.store(true, Ordering::Relaxed);
+            RESUME_CAPTURE.store(true, Ordering::Relaxed);
         }
         if route.to_map {
             crate::mapmouse::on_message(hwnd, message, wparam, lparam);
@@ -1733,7 +1736,7 @@ pub fn handle_window_message(
     } else {
         let on_menu = if message == wm::WM_INPUT
             && CAPTURED.load(Ordering::Relaxed)
-            && !MENU_RELEASED.load(Ordering::Relaxed)
+            && !RESUME_CAPTURE.load(Ordering::Relaxed)
             && hint_fresh
             && !MENU_OPEN_HINT.load(Ordering::Relaxed)
         {
@@ -1742,10 +1745,9 @@ pub fn handle_window_message(
             crate::menumouse::is_menu_active()
         };
         if on_menu {
-            MAP_RELEASED.store(false, Ordering::Relaxed);
             if CAPTURED.load(Ordering::Relaxed) {
                 set_capture(hwnd, false);
-                MENU_RELEASED.store(true, Ordering::Relaxed);
+                RESUME_CAPTURE.store(true, Ordering::Relaxed);
             }
             if matches!(
                 message,
@@ -1759,26 +1761,26 @@ pub fn handle_window_message(
                 crate::menumouse::on_message(hwnd, message, wparam, lparam);
                 return false;
             }
-        } else if (MAP_RELEASED.load(Ordering::Relaxed) || MENU_RELEASED.load(Ordering::Relaxed))
+        } else if RESUME_CAPTURE.load(Ordering::Relaxed)
             && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
             && !crate::settings::is_open()
         {
-            MAP_RELEASED.store(false, Ordering::Relaxed);
-            MENU_RELEASED.store(false, Ordering::Relaxed);
             set_capture(hwnd, true);
+            if CAPTURED.load(Ordering::Relaxed) {
+                RESUME_CAPTURE.store(false, Ordering::Relaxed);
+            }
         }
     }
 
     match message {
         wm::WM_SIZE | wm::WM_MOVE => {
             if CAPTURED.load(Ordering::Relaxed) {
-                clip_cursor_to_client_center(hwnd);
+                let _ = clip_cursor_to_client_center(hwnd);
             }
             false
         }
         wm::WM_KILLFOCUS => {
-            MAP_RELEASED.store(false, Ordering::Relaxed);
-            MENU_RELEASED.store(false, Ordering::Relaxed);
+            RESUME_CAPTURE.store(false, Ordering::Relaxed);
             crate::mapmouse::on_focus_lost();
             crate::menumouse::on_focus_lost();
             set_capture(hwnd, false);
@@ -1786,13 +1788,12 @@ pub fn handle_window_message(
         }
         wm::WM_ACTIVATE => {
             if (wparam & 0xFFFF) == 0 {
-                MAP_RELEASED.store(false, Ordering::Relaxed);
-                MENU_RELEASED.store(false, Ordering::Relaxed);
+                RESUME_CAPTURE.store(false, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
                 crate::menumouse::on_focus_lost();
                 set_capture(hwnd, false);
             } else if CAPTURED.load(Ordering::Relaxed) {
-                clip_cursor_to_client_center(hwnd);
+                let _ = clip_cursor_to_client_center(hwnd);
             }
             false
         }
@@ -2160,8 +2161,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     let direct_active = crate::mousehook::active();
     let captured = CAPTURED.load(Ordering::Relaxed);
+    let menu_active = crate::menumouse::is_menu_active();
     MAP_OPEN_HINT.store(crate::mapmouse::is_map_active(), Ordering::Relaxed);
-    MENU_OPEN_HINT.store(crate::menumouse::is_menu_active(), Ordering::Relaxed);
+    MENU_OPEN_HINT.store(menu_active, Ordering::Relaxed);
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
 
@@ -2250,7 +2252,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
 
     // Native UI menu clicks and scroll wheel (`crate::menumouse`): A/B/D-Pad Up/Down.
-    let menu = crate::menumouse::pad();
+    let menu = crate::menumouse::pad(menu_active);
     if menu.a {
         buttons |= A;
     }
