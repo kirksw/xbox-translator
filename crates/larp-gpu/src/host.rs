@@ -2333,6 +2333,7 @@ pub(crate) struct HostList {
     /// by `clear()`, so `reset()` skips a redundant second `clear()` on lists
     /// already cleared in `release()`.
     dirty: std::sync::atomic::AtomicBool,
+    has_open_uses: std::sync::atomic::AtomicBool,
     /// The twins of depth textures the list's commands name
     /// ([`HostList::holds_twin`]), by twin.
     twins: Mutex<FastMap<usize, std::sync::Arc<crate::resource::Twin>>>,
@@ -6894,6 +6895,7 @@ impl Host {
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
+                has_open_uses: std::sync::atomic::AtomicBool::new(false),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
@@ -10265,25 +10267,28 @@ impl Host {
         // console's GPU reads them when the list runs.
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
-        SENT_OBJECTS.with_borrow_mut(|sent| sent.clear());
-        for l in runs.iter() {
-            // Diagnostics: the list's uses of textures against the title's
-            // barriers, in the order of submission.
-            #[cfg(feature = "diagnostics")]
-            crate::barriers::submitted(l);
-            let used = l.take_open_uses();
-            for object in used.iter().filter(|o| o.in_class()) {
-                if !SENT_OBJECTS.with_borrow_mut(|sent| sent.first(object)) {
-                    continue;
+        {
+            let _zone = larp_tracy::zone!("submit: open_uses");
+            SENT_OBJECTS.with_borrow_mut(|sent| sent.clear());
+            for l in runs.iter() {
+                // Diagnostics: the list's uses of textures against the title's
+                // barriers, in the order of submission.
+                #[cfg(feature = "diagnostics")]
+                crate::barriers::submitted(l);
+                let used = l.take_open_uses();
+                for object in used.iter().filter(|o| o.in_class()) {
+                    if !SENT_OBJECTS.with_borrow_mut(|sent| sent.first(object)) {
+                        continue;
+                    }
+                    crate::bufobj::lock_event(object);
+                    if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
+                        crate::bufobj::sent_at_submission(object.len as u64);
+                    }
                 }
-                crate::bufobj::lock_event(object);
-                if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
-                    crate::bufobj::sent_at_submission(object.len as u64);
+                #[cfg(feature = "diagnostics")]
+                if !used.is_empty() {
+                    crate::bufobj::submitting(used);
                 }
-            }
-            #[cfg(feature = "diagnostics")]
-            if !used.is_empty() {
-                crate::bufobj::submitting(used);
             }
         }
         #[cfg(feature = "diagnostics")]

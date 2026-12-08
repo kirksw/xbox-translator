@@ -474,7 +474,7 @@ pub(crate) fn counts() -> [u64; 5] {
 
 const FRESH_HEAP: u64 = 64 << 20;
 const FRESH_MOST: u64 = 16 << 20;
-const FRESH_TEX_MOST: u64 = 1 << 20;
+const FRESH_TEX_MOST: u64 = 8 << 20;
 const FRESH_SPARES: usize = 2;
 const FRESH_SLOT_CARD: usize = 0;
 const FRESH_SLOT_SHARED: usize = 1;

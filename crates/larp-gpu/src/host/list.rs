@@ -187,6 +187,7 @@ impl HostList {
     pub(super) fn clear(&self) {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
+        self.has_open_uses.store(false, Ordering::Release);
         {
             let mut deferred = self.deferred();
             deferred.clear();
@@ -1006,6 +1007,7 @@ impl HostList {
                     && !deferred.open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, object))
                 {
                     deferred.open_uses.push(object.clone());
+                    self.has_open_uses.store(true, Ordering::Release);
                     #[cfg(feature = "diagnostics")]
                     {
                         let asked = _to - _from;
@@ -1071,6 +1073,7 @@ impl HostList {
                             && !deferred.open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, object))
                         {
                             deferred.open_uses.push(object.clone());
+                            self.has_open_uses.store(true, Ordering::Release);
                             #[cfg(feature = "diagnostics")]
                             open_diag.push((object.clone(), from, asked, len, ask));
                         }
@@ -1557,6 +1560,7 @@ impl HostList {
             return false;
         }
         d.open_uses.push(object.clone());
+        self.has_open_uses.store(true, Ordering::Release);
         drop(d);
         #[cfg(feature = "diagnostics")]
         crate::bufobj::used_open(object);
@@ -1574,6 +1578,9 @@ impl HostList {
     /// The buffer objects noted by [`HostList::note_open_use`] since the
     /// reset, taken (at the list's submission).
     pub(crate) fn take_open_uses(&self) -> Vec<std::sync::Arc<crate::bufobj::Object>> {
+        if !self.has_open_uses.swap(false, Ordering::AcqRel) {
+            return Vec::new();
+        }
         std::mem::take(&mut self.deferred().open_uses)
     }
 
