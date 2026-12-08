@@ -479,7 +479,8 @@ const FRESH_SPARES: usize = 2;
 const FRESH_SLOT_CARD: usize = 0;
 const FRESH_SLOT_SHARED: usize = 1;
 const FRESH_SLOT_TEX: usize = 2;
-const FRESH_SLOTS: usize = 3;
+const FRESH_SLOT_GPU_UPLOAD: usize = 3;
+const FRESH_SLOTS: usize = 4;
 
 /// Whether fresh zeroed placed heaps are enabled for shadow/title host copies
 /// (`LARP_SHADOW_FRESH_HEAPS`, default ON; set `=0` to fall back to committed).
@@ -500,6 +501,18 @@ fn fresh_textures_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         !std::env::var("LARP_FRESH_TEXTURES")
+            .is_ok_and(|v| matches!(v.trim(), "0" | "false" | "off" | "no"))
+    })
+}
+
+/// Whether fresh zeroed placed `GPU_UPLOAD` heaps are enabled for list scratch
+/// chunks (`LARP_FRESH_GPU_UPLOAD`, default ON; set `=0` to fall back to
+/// `CreateCommittedResource`).
+#[inline]
+fn fresh_gpu_upload_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_FRESH_GPU_UPLOAD")
             .is_ok_and(|v| matches!(v.trim(), "0" | "false" | "off" | "no"))
     })
 }
@@ -525,7 +538,7 @@ impl FreshKindState {
 struct FreshPools {
     device: Option<ID3D12Device>,
     worker_started: bool,
-    /// Indexed by 0 = Kind::Card buffers, 1 = Kind::Shared buffers, 2 = non-RT/DS textures.
+    /// Indexed by 0 = Card buffers, 1 = Shared buffers, 2 = non-RT/DS textures, 3 = GPU_UPLOAD buffers.
     kinds: [FreshKindState; FRESH_SLOTS],
 }
 
@@ -536,7 +549,12 @@ static FRESH: (Mutex<FreshPools>, std::sync::Condvar) = (
     Mutex::new(FreshPools {
         device: None,
         worker_started: false,
-        kinds: [FreshKindState::new(), FreshKindState::new(), FreshKindState::new()],
+        kinds: [
+            FreshKindState::new(),
+            FreshKindState::new(),
+            FreshKindState::new(),
+            FreshKindState::new(),
+        ],
     }),
     std::sync::Condvar::new(),
 );
@@ -576,6 +594,13 @@ fn create_zeroed_heap(device: &ID3D12Device, slot: usize) -> Option<ID3D12Heap> 
             crate::hostmem::Pool::Textures,
             "fresh zeroed texture heap",
             "fresh zeroed non-RT/DS texture heap",
+        ),
+        FRESH_SLOT_GPU_UPLOAD => (
+            D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+            D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            crate::hostmem::Pool::Bind,
+            "fresh zeroed gpu_upload heap",
+            "fresh zeroed GPU_UPLOAD scratch heap",
         ),
         _ => return None,
     };
@@ -739,6 +764,50 @@ pub(crate) fn fresh_texture(
         return None;
     }
     Some(texture)
+}
+
+/// Places a CPU-mapped `D3D12_HEAP_TYPE_GPU_UPLOAD` scratch buffer in a
+/// background-preallocated fresh `ID3D12Heap`, avoiding multi-worker WDDM
+/// `CreateCommittedResource` convoys in `take_chunk` on high-draw bursts.
+#[track_caller]
+pub(crate) fn fresh_gpu_upload_buffer(
+    device: &ID3D12Device,
+    size: u64,
+    uav: bool,
+) -> Option<(ID3D12Resource, *mut u8)> {
+    if !fresh_gpu_upload_enabled() {
+        return None;
+    }
+    let len = size.max(1).next_multiple_of(STEP);
+    if len > FRESH_MOST {
+        return None;
+    }
+    let (heap, at) = take_fresh_aligned(device, FRESH_SLOT_GPU_UPLOAD, len, STEP)?;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: live GPU_UPLOAD heap and exclusively owned, 64 KiB-aligned slice.
+    let placed = unsafe {
+        device.CreatePlacedResource(&heap, at, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+    };
+    let buffer = placed.ok().and(made)?;
+    if !crate::poolheap::hold(&buffer, &heap) {
+        return None;
+    }
+    let mut data = std::ptr::null_mut();
+    let read_none = D3D12_RANGE { Begin: 0, End: 0 };
+    // SAFETY: valid persistently mapped write-combined GPU_UPLOAD buffer.
+    unsafe { buffer.Map(0, Some(&read_none), Some(&mut data)) }.ok()?;
+    Some((buffer, data.cast()))
 }
 
 /// Places a zero-initialized buffer in a fresh `ID3D12Heap` of `kind`.

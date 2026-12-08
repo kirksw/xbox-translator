@@ -7704,6 +7704,7 @@ impl Host {
         }
         let due = crate::texevents::due();
         if !due.is_empty() {
+            let _zone = larp_tracy::zone!("texture_send: due flips");
             let began = std::time::Instant::now();
             for handle in due {
                 crate::descriptor::mirror_now(handle);
@@ -7713,18 +7714,21 @@ impl Host {
         }
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
-        for (handle, hosted) in crate::texevents::lingered(finished()) {
-            // (A slot shows only a texture that was made.)
-            if let Some(texture) = hosted.made()
-                && crate::descriptor::unmake_shown(handle, texture)
-            {
-                crate::slotfree::nulled(
-                    handle,
-                    false,
-                    || "a released texture of the registry".to_string(),
-                    || "by the end of a linger".to_string(),
-                );
-                crate::texevents::nulled();
+        {
+            let _zone = larp_tracy::zone!("texture_send: lingered");
+            for (handle, hosted) in crate::texevents::lingered(finished()) {
+                // (A slot shows only a texture that was made.)
+                if let Some(texture) = hosted.made()
+                    && crate::descriptor::unmake_shown(handle, texture)
+                {
+                    crate::slotfree::nulled(
+                        handle,
+                        false,
+                        || "a released texture of the registry".to_string(),
+                        || "by the end of a linger".to_string(),
+                    );
+                    crate::texevents::nulled();
+                }
             }
         }
     }
@@ -12120,6 +12124,14 @@ impl Host {
                 None
             }
         }))?;
+        if matches!(kind, Kind::GpuUpload)
+            && pool == Pool::Bind
+            && !uav
+            && let Some((buffer, data)) = crate::heaps::fresh_gpu_upload_buffer(&self.device, size, false)
+        {
+            note_buffer("mapped in the card's memory", &buffer, size);
+            return Some((buffer, data));
+        }
         let reported_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
