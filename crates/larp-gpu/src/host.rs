@@ -7737,6 +7737,7 @@ impl Host {
 
     /// [`Host::texture_send`]'s drain of what the events queued.
     fn texture_drain(&self, number: u64, drained: crate::texevents::Drained) {
+        let _zone = larp_tracy::zone!("texture_drain");
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger`).
         for (handle, hosted) in drained.unbind {
@@ -7967,9 +7968,12 @@ impl Host {
             // the handle's entry: it is the entry from here on, before the
             // handle's slots are made again below.
             crate::texevents::handle_sent(*handle, hosted);
-            // A loaded handle's upload is on the queue ahead of anything
-            // sent from here on (`crate::mips::level_image`).
-            crate::mips::sent(*handle);
+        }
+        // A loaded handle's upload is on the queue ahead of anything
+        // sent from here on (`crate::mips::level_image`); batched under one `MIPS` lock.
+        if !shows.is_empty() {
+            let handles: Vec<u64> = shows.iter().map(|(h, _)| *h).collect();
+            crate::mips::sent_batch(&handles);
         }
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);

@@ -1968,6 +1968,12 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let mut ops = Vec::new();
     match (&shape, &hosted) {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
+            // Speculatively pre-create the host texture here on the loading
+            // thread (outside `MIPS` and `Host::submit`) so `Host::mips_send`
+            // never stalls `larp-submit` on `D3D12MA` / `CreateHeap`.
+            if hosted.made().is_none() {
+                hosted.try_precreate();
+            }
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
             let layout = shape.layout();
@@ -2250,17 +2256,22 @@ thread_local! {
         const { std::cell::RefCell::new(VecDeque::new()) };
 }
 
-/// The drain sent the uploads queued ahead of `handle`'s exchange
-/// (`Host::mips_send`, after its list is on the graphics queue): a loaded
-/// handle's levels are read on the card from here on ([`level_image`]),
-/// and its upload memory goes.
-pub(crate) fn sent(handle: u64) {
+/// The drain sent the uploads queued ahead of `handles`' exchanges
+/// (`Host::mips_send`, after its list is on the graphics queue): loaded
+/// handles' levels are read on the card from here on ([`level_image`]),
+/// and their upload memory goes. Batched under a single `MIPS` lock.
+pub(crate) fn sent_batch(handles: &[u64]) {
+    if handles.is_empty() {
+        return;
+    }
     with_mips(|m| {
-        if let Ok(r) = record(m, handle)
-            && let Some(l) = r.loaded.as_mut()
-        {
-            l.unsent = None;
-            l.sent = true;
+        for &handle in handles {
+            if let Ok(r) = record(m, handle)
+                && let Some(l) = r.loaded.as_mut()
+            {
+                l.unsent = None;
+                l.sent = true;
+            }
         }
     });
 }

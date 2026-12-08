@@ -98,6 +98,10 @@ pub(crate) struct Shadow {
     /// The frame a title buffer's copy was last asked for in (for the
     /// count of small copies asked for per frame, [`SMALL`]).
     seen: AtomicU64,
+    /// Serializes concurrent [`owned_upload`] calls for this same `Shadow` so
+    /// `OWNED_SENDS` can be released during `read_title` without allowing two
+    /// uploads of the same buffer to reorder.
+    upload_lock: Mutex<()>,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
     /// `buffer` is in the card's memory and `data` maps it there
@@ -1881,6 +1885,7 @@ impl Shadow {
             },
             card: None,
             seen: AtomicU64::new(u64::MAX),
+            upload_lock: Mutex::new(()),
             window: false,
             mapped: false,
             owned: false,
@@ -3775,15 +3780,24 @@ fn first_sends(
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    let _zone = larp_tracy::zone!("shadow: owned_upload");
+    // Serialize concurrent uploads of the *same* `Shadow` so a later copy
+    // always reads later bytes and queues after an earlier one, while letting
+    // uploads of *different* shadows run `read_title` in parallel outside
+    // `OWNED_SENDS` (lock order: `shadow.upload_lock` -> `OWNED_SENDS`).
+    let _per_shadow = shadow.upload_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut made: Option<crate::staging::Made> = None;
-    loop {
+    let piece = loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) => {
-                owned_upload_held(sends, piece, shadow, why);
-                // (Made for another length: dropped unlocked.)
+                // `piece` owns an exclusive `[offset..offset+len)` slice whose
+                // arena has `waiting >= 1` until `owned_sends()` drains our
+                // pushed `OwnedSend`, so `OWNED_SENDS` can be dropped across
+                // the `read_title` copy.
+                drop(sends);
                 drop(made);
-                return;
+                break piece;
             }
             Err(want) => {
                 drop(sends);
@@ -3797,7 +3811,12 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
                 }
             }
         }
-    }
+    };
+    copy_owned_piece(&piece, shadow, why);
+    let crate::staging::Piece { buffer: upload, offset, arena, .. } = piece;
+    let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len: shadow.len, arena });
+    OWNED_WAITING.store(true, Ordering::Release);
 }
 
 /// No upload memory could be made for the copy `shadow`'s upload: its bytes
@@ -3814,19 +3833,11 @@ fn no_upload(shadow: &Shadow) {
     }
 }
 
-/// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
-/// piece of upload memory cut in that same section (`piece`, of
-/// `shadow.len` bytes at least).
-fn owned_upload_held(
-    mut sends: std::sync::MutexGuard<'static, Sends>,
-    piece: crate::staging::Piece,
-    shadow: &Arc<Shadow>,
-    why: Upload,
-) {
+/// Copies `shadow`'s title bytes into the exclusively owned staging `piece`.
+fn copy_owned_piece(piece: &crate::staging::Piece, shadow: &Shadow, why: Upload) {
     let len = shadow.len;
-    let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     // SAFETY: the upload memory's mapping, `len` bytes at least.
-    let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
+    let into = unsafe { std::slice::from_raw_parts_mut(piece.data, len as usize) };
     match &shadow.uploaded {
         Some(object) => {
             let why = match why {
@@ -3873,7 +3884,20 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+}
+
+/// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
+/// piece of upload memory cut in that same section (`piece`, of
+/// `shadow.len` bytes at least).
+fn owned_upload_held(
+    mut sends: std::sync::MutexGuard<'static, Sends>,
+    piece: crate::staging::Piece,
+    shadow: &Arc<Shadow>,
+    why: Upload,
+) {
+    copy_owned_piece(&piece, shadow, why);
+    let crate::staging::Piece { buffer: upload, offset, arena, .. } = piece;
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len: shadow.len, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
