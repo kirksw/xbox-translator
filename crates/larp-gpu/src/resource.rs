@@ -2369,6 +2369,13 @@ fn host_texture(
                 }
             }
         }
+        if d.flags == 0 && formats.is_empty() && clear_value.is_none() {
+            let _zone = larp_tracy::zone!("host texture: fresh CreatePlacedResource2");
+            if let Some(t) = crate::heaps::fresh_texture(device, &desc1, D3D12_BARRIER_LAYOUT(state as i32)) {
+                pooled.set(true);
+                return Ok(Some(t));
+            }
+        }
         let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
         // SAFETY: a description of the host's layout, a clear value of the
         // same (format, then color or depth and stencil), the formats as

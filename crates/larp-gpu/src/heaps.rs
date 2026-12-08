@@ -474,7 +474,12 @@ pub(crate) fn counts() -> [u64; 5] {
 
 const FRESH_HEAP: u64 = 64 << 20;
 const FRESH_MOST: u64 = 16 << 20;
+const FRESH_TEX_MOST: u64 = 1 << 20;
 const FRESH_SPARES: usize = 2;
+const FRESH_SLOT_CARD: usize = 0;
+const FRESH_SLOT_SHARED: usize = 1;
+const FRESH_SLOT_TEX: usize = 2;
+const FRESH_SLOTS: usize = 3;
 
 /// Whether fresh zeroed placed heaps are enabled for shadow/title host copies
 /// (`LARP_SHADOW_FRESH_HEAPS`, default ON; set `=0` to fall back to committed).
@@ -483,6 +488,18 @@ pub(crate) fn fresh_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         !std::env::var("LARP_SHADOW_FRESH_HEAPS")
+            .is_ok_and(|v| matches!(v.trim(), "0" | "false" | "off" | "no"))
+    })
+}
+
+/// Whether fresh zeroed placed heaps are enabled for small, non-RT/DS, non-UAV
+/// transient title textures (`LARP_FRESH_TEXTURES`, default ON; set `=0` to
+/// fall back to `CreateCommittedResource3`).
+#[inline]
+fn fresh_textures_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_FRESH_TEXTURES")
             .is_ok_and(|v| matches!(v.trim(), "0" | "false" | "off" | "no"))
     })
 }
@@ -508,8 +525,8 @@ impl FreshKindState {
 struct FreshPools {
     device: Option<ID3D12Device>,
     worker_started: bool,
-    /// Indexed by 0 = Kind::Card, 1 = Kind::Shared.
-    kinds: [FreshKindState; 2],
+    /// Indexed by 0 = Kind::Card buffers, 1 = Kind::Shared buffers, 2 = non-RT/DS textures.
+    kinds: [FreshKindState; FRESH_SLOTS],
 }
 
 // SAFETY: ID3D12Device and ID3D12Heap are free-threaded COM interfaces.
@@ -519,48 +536,64 @@ static FRESH: (Mutex<FreshPools>, std::sync::Condvar) = (
     Mutex::new(FreshPools {
         device: None,
         worker_started: false,
-        kinds: [FreshKindState::new(), FreshKindState::new()],
+        kinds: [FreshKindState::new(), FreshKindState::new(), FreshKindState::new()],
     }),
     std::sync::Condvar::new(),
 );
 
 fn fresh_slot(kind: Kind) -> Option<usize> {
     match kind {
-        Kind::Card => Some(0),
-        Kind::Shared => Some(1),
+        Kind::Card => Some(FRESH_SLOT_CARD),
+        Kind::Shared => Some(FRESH_SLOT_SHARED),
         _ => None,
     }
 }
 
-fn fresh_kind_from_slot(slot: usize) -> Kind {
-    if slot == 0 { Kind::Card } else { Kind::Shared }
-}
-
-fn create_zeroed_heap(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap> {
-    let desc = D3D12_HEAP_DESC {
-        SizeInBytes: FRESH_HEAP,
-        Properties: match kind {
-            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Kind::Shared => D3D12_HEAP_PROPERTIES {
+fn create_zeroed_heap(device: &ID3D12Device, slot: usize) -> Option<ID3D12Heap> {
+    let (props, flags, pool, label, name) = match slot {
+        FRESH_SLOT_CARD => (
+            D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            crate::hostmem::Pool::Copies,
+            "fresh zeroed heap",
+            "fresh zeroed shadow heap",
+        ),
+        FRESH_SLOT_SHARED => (
+            D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_CUSTOM,
                 CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
                 MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
                 ..Default::default()
             },
-            _ => return None,
-        },
+            D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            crate::hostmem::Pool::Copies,
+            "fresh zeroed heap",
+            "fresh zeroed shadow heap",
+        ),
+        FRESH_SLOT_TEX => (
+            D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+            crate::hostmem::Pool::Textures,
+            "fresh zeroed texture heap",
+            "fresh zeroed non-RT/DS texture heap",
+        ),
+        _ => return None,
+    };
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: FRESH_HEAP,
+        Properties: props,
         Alignment: 0,
         // Intentionally WITHOUT D3D12_HEAP_FLAG_CREATE_NOT_ZEROED: WDDM/D3D12
         // guarantees every page of a freshly created heap is zero-initialized.
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        Flags: flags,
     };
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain heap creation on a live device.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
     let heap = made.ok().and(heap)?;
-    crate::made::at("fresh zeroed heap", FRESH_HEAP);
-    crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
-    crate::host::name(&heap, || "fresh zeroed shadow heap".into());
+    crate::made::at(label, FRESH_HEAP);
+    crate::hostmem::heap(pool, &heap);
+    crate::host::name(&heap, || name.into());
     Some(heap)
 }
 
@@ -579,7 +612,7 @@ fn ensure_fresh_worker(guard: &mut FreshPools, device: &ID3D12Device) {
                 let work = {
                     let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
-                        let next = (0..2).find(|&s| {
+                        let next = (0..FRESH_SLOTS).find(|&s| {
                             let k = &g.kinds[s];
                             k.wanted && !k.refused && k.spares.len() < FRESH_SPARES
                         });
@@ -590,8 +623,7 @@ fn ensure_fresh_worker(guard: &mut FreshPools, device: &ID3D12Device) {
                     }
                 };
                 let (slot, dev) = work;
-                let kind = fresh_kind_from_slot(slot);
-                let made = create_zeroed_heap(&dev, kind);
+                let made = create_zeroed_heap(&dev, slot);
                 let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
                 match made {
                     Some(heap) => {
@@ -603,7 +635,7 @@ fn ensure_fresh_worker(guard: &mut FreshPools, device: &ID3D12Device) {
                         if !g.kinds[slot].refused {
                             g.kinds[slot].refused = true;
                             tracing::warn!(
-                                kind = kind as usize,
+                                slot,
                                 "fresh zeroed heap pool: CreateHeap failed; falling back to committed"
                             );
                         }
@@ -615,6 +647,51 @@ fn ensure_fresh_worker(guard: &mut FreshPools, device: &ID3D12Device) {
         Ok(_) => guard.worker_started = true,
         Err(e) => tracing::warn!(%e, "fresh zeroed heap pool: failed to spawn worker thread"),
     }
+}
+
+fn take_fresh_aligned(device: &ID3D12Device, slot: usize, size: u64, align: u64) -> Option<(ID3D12Heap, u64)> {
+    let align = align.max(STEP);
+    let len = size.max(1).next_multiple_of(STEP);
+    let (lock, cv) = &FRESH;
+    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_fresh_worker(&mut g, device);
+    let k = &mut g.kinds[slot];
+    k.wanted = true;
+    // Always consume already-allocated active/spare heaps even if a later refill failed.
+    if let Some((ref heap, ref mut cursor)) = k.active {
+        let at = cursor.next_multiple_of(align);
+        if let Some(end) = at.checked_add(len)
+            && end <= FRESH_HEAP
+        {
+            *cursor = end;
+            let need_wake = *cursor >= FRESH_HEAP / 2 && !k.refused && k.spares.len() < FRESH_SPARES;
+            let h = heap.clone();
+            drop(g);
+            if need_wake {
+                cv.notify_one();
+            }
+            return Some((h, at));
+        }
+    }
+    if let Some(heap) = k.spares.pop_front() {
+        let h = heap.clone();
+        k.active = Some((heap, len));
+        let need_wake = !k.refused;
+        drop(g);
+        if need_wake {
+            cv.notify_one();
+        }
+        return Some((h, 0));
+    }
+    // No spare ready: wake the background refill worker and let the caller
+    // fall back to a committed resource instead of stalling multiple threads on
+    // foreground 64 MiB CreateHeap calls.
+    let need_wake = !k.refused;
+    drop(g);
+    if need_wake {
+        cv.notify_one();
+    }
+    None
 }
 
 /// Bump-allocates a never-used `[offset, offset + len)` slice from a fresh
@@ -631,44 +708,37 @@ pub(crate) fn take_fresh(device: &ID3D12Device, kind: Kind, size: u64) -> Option
     if len > FRESH_MOST {
         return None;
     }
-    let (lock, cv) = &FRESH;
-    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-    ensure_fresh_worker(&mut g, device);
-    let k = &mut g.kinds[slot];
-    k.wanted = true;
-    // Always consume already-allocated active/spare heaps even if a later refill failed.
-    if let Some((ref heap, ref mut cursor)) = k.active
-        && FRESH_HEAP - *cursor >= len
-    {
-        let at = *cursor;
-        *cursor += len;
-        let need_wake = *cursor >= FRESH_HEAP / 2 && !k.refused && k.spares.len() < FRESH_SPARES;
-        let h = heap.clone();
-        drop(g);
-        if need_wake {
-            cv.notify_one();
-        }
-        return Some((h, at));
+    take_fresh_aligned(device, slot, len, STEP)
+}
+
+/// Places a small, non-RT/DS, non-UAV, non-castable title texture in a
+/// background-preallocated fresh zeroed `ID3D12Heap` via `CreatePlacedResource2`,
+/// avoiding WDDM's `CreateCommittedResource3` kernel stall on transient HUD
+/// textures (e.g. `256x1` LUTs created every frame).
+#[track_caller]
+pub(crate) fn fresh_texture(
+    device: &ID3D12Device10,
+    desc: &D3D12_RESOURCE_DESC1,
+    layout: D3D12_BARRIER_LAYOUT,
+) -> Option<ID3D12Resource> {
+    if !fresh_textures_enabled() || desc.Flags != D3D12_RESOURCE_FLAG_NONE {
+        return None;
     }
-    if let Some(heap) = k.spares.pop_front() {
-        let h = heap.clone();
-        k.active = Some((heap, len));
-        let need_wake = !k.refused;
-        drop(g);
-        if need_wake {
-            cv.notify_one();
-        }
-        return Some((h, 0));
+    // SAFETY: live device and valid resource description.
+    let info = unsafe { device.GetResourceAllocationInfo2(0, 1, desc, None) };
+    if info.SizeInBytes == u64::MAX || info.SizeInBytes == 0 || info.SizeInBytes > FRESH_TEX_MOST {
+        return None;
     }
-    // No spare ready: wake the background refill worker and let the caller
-    // fall back to a committed buffer instead of stalling multiple threads on
-    // foreground 64 MiB CreateHeap calls.
-    let need_wake = !k.refused;
-    drop(g);
-    if need_wake {
-        cv.notify_one();
+    let base: ID3D12Device = device.cast().ok()?;
+    let (heap, at) = take_fresh_aligned(&base, FRESH_SLOT_TEX, info.SizeInBytes, info.Alignment.max(STEP))?;
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: live zeroed non-RT/DS texture heap and exclusively owned, never-reused aligned slice.
+    let placed = unsafe { device.CreatePlacedResource2(&heap, at, desc, layout, None, None, &mut made) };
+    let texture = placed.ok().and(made)?;
+    if !crate::poolheap::hold(&texture, &heap) {
+        return None;
     }
-    None
+    Some(texture)
 }
 
 /// Places a zero-initialized buffer in a fresh `ID3D12Heap` of `kind`.
