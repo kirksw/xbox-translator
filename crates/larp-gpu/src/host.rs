@@ -3202,7 +3202,15 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
+    let t_chunk = if crate::list::thin::thin_stall_threshold_us() > 0 {
+        Some(std::time::Instant::now())
+    } else {
+        None
+    };
     let (buffer, data, card) = scratch_buffer(host, size)?;
+    if let Some(t) = t_chunk {
+        crate::list::thin::note_take_chunk(t.elapsed().as_micros() as u64);
+    }
     name(&buffer, || "list scratch".into());
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -9904,7 +9912,7 @@ impl Host {
         crate::copystat::submission_begins();
         // Diagnostics: the phases of the submission (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
-        let hitch_on = present::hitch_threshold_us() > 0;
+        let hitch_on = present::hitch_collecting();
         let t_heap = hitch_on.then(std::time::Instant::now);
         // Resolve any deferred heap-pass tickets before taking `self.submitted`
         // so waiting on an in-flight heap pass never stalls other submissions.
@@ -11970,6 +11978,24 @@ impl Host {
     /// counted in `pool` (`crate::hostmem`); committed, so zeroed.
     #[track_caller]
     pub(crate) fn shared_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if pool == Pool::Copies
+            && let Some(b) = crate::heaps::fresh_buffer(
+                &self.device,
+                crate::heaps::Kind::Shared,
+                size,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            )
+        {
+            let mut data = std::ptr::null_mut();
+            // SAFETY: freshly placed CPU-visible write-back buffer.
+            if unsafe { b.Map(0, None, Some(&mut data)) }.is_ok() {
+                MADE[2].fetch_add(1, Ordering::Relaxed);
+                MADE[3].fetch_add(size, Ordering::Relaxed);
+                note_buffer("shared", &b, size);
+                return Some((b, data.cast()));
+            }
+        }
         crate::made::at("shared buffer", size);
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
@@ -12171,6 +12197,20 @@ impl Host {
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn uav_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+        if pool == Pool::Copies
+            && let Some(b) = crate::heaps::fresh_buffer(
+                &self.device,
+                crate::heaps::Kind::Card,
+                size,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            )
+        {
+            MADE[4].fetch_add(1, Ordering::Relaxed);
+            MADE[5].fetch_add(size, Ordering::Relaxed);
+            note_buffer("unordered access", &b, size);
+            return Some(b);
+        }
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
@@ -12237,6 +12277,32 @@ impl Host {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
+        if placement.is_none()
+            && let Some((heap, offset)) = crate::heaps::take_fresh(&self.device, crate::heaps::Kind::Card, size)
+        {
+            let mut placed_buf: Option<ID3D12Resource> = None;
+            // SAFETY: live zeroed heap and an exclusively owned, never-reused 64 KiB-aligned slice.
+            let ok = unsafe {
+                device.CreatePlacedResource2(
+                    &heap,
+                    offset,
+                    &desc,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED,
+                    None,
+                    None,
+                    &mut placed_buf,
+                )
+            }
+            .is_ok();
+            if ok && let Some(b) = placed_buf.take() && crate::poolheap::hold(&b, &heap) {
+                MADE[4].fetch_add(1, Ordering::Relaxed);
+                MADE[5].fetch_add(size, Ordering::Relaxed);
+                note_buffer("unordered access", &b, size);
+                return Some(b);
+            }
+            // Drop any partially-created resource before `heap` drops, then fall through to committed.
+            drop(placed_buf);
+        }
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: a plain buffer, with a live heap for a placed allocation.
         let made = unsafe {

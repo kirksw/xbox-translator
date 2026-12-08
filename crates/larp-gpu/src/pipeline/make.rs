@@ -355,19 +355,36 @@ const WAIT_BUDGET: Duration = Duration::from_millis(500);
 /// past menus, loading screens, and post-settings frame resets).
 static STEADY_WORLD_FRAMES: AtomicU64 = AtomicU64::new(0);
 
-/// Minimum consecutive steady-world frames before newly-seen non-lasting
+/// Consecutive presented frames with < 100 draws (real menu / loading screen),
+/// preventing a single async `LARP_THIN` 0-draw present from resetting steady-world state.
+static LOW_DRAW_STREAK: AtomicU64 = AtomicU64::new(0);
+
+/// Minimum steady-world frames before newly-seen non-lasting
 /// graphics PSOs compile asynchronously on background workers.
 const STEADY_WORLD_THRESHOLD: u64 = 120;
 
+/// Consecutive `< 100`-draw frames required to leave steady-world mode.
+const LOW_DRAW_RESET_THRESHOLD: u64 = 15;
+
 /// Called once per present with the number of draws recorded in that frame.
 pub(crate) fn note_present(frame_draws: u64) {
-    if frame_draws >= 500 {
-        let cur = STEADY_WORLD_FRAMES.load(Ordering::Relaxed);
-        if cur < STEADY_WORLD_THRESHOLD {
-            STEADY_WORLD_FRAMES.store(cur + 1, Ordering::Relaxed);
+    if frame_draws >= 100 {
+        LOW_DRAW_STREAK.store(0, Ordering::Relaxed);
+        if frame_draws >= 500 {
+            let cur = STEADY_WORLD_FRAMES.load(Ordering::Relaxed);
+            if cur < STEADY_WORLD_THRESHOLD {
+                let next = cur + 1;
+                STEADY_WORLD_FRAMES.store(next, Ordering::Relaxed);
+                if next == STEADY_WORLD_THRESHOLD && crate::perf_flags::opt_async_world_psos() {
+                    tracing::info!("pipeline: steady 3D world active — async world PSO compilation enabled");
+                }
+            }
         }
-    } else if STEADY_WORLD_FRAMES.load(Ordering::Relaxed) != 0 {
-        STEADY_WORLD_FRAMES.store(0, Ordering::Relaxed);
+    } else {
+        let low = LOW_DRAW_STREAK.fetch_add(1, Ordering::Relaxed) + 1;
+        if low >= LOW_DRAW_RESET_THRESHOLD && STEADY_WORLD_FRAMES.load(Ordering::Relaxed) != 0 {
+            STEADY_WORLD_FRAMES.store(0, Ordering::Relaxed);
+        }
     }
 }
 
@@ -585,6 +602,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
+    crate::list::thin::note_pso_wait(waited.as_micros() as u64);
     let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(e) = episode.as_mut() {
         e.waits += 1;

@@ -166,8 +166,13 @@ pub(crate) fn hitch_threshold_us() -> u64 {
 }
 
 #[inline]
+pub(crate) fn hitch_collecting() -> bool {
+    hitch_threshold_us() > 0 || crate::bench::enabled()
+}
+
+#[inline]
 pub(crate) fn hitch_add(slot: usize, us: u64) {
-    if us > 0 && hitch_threshold_us() > 0 {
+    if us > 0 && hitch_collecting() {
         HITCH_US[slot].fetch_add(us, Ordering::Relaxed);
     }
 }
@@ -180,6 +185,8 @@ struct Meter {
     copy_stats_frames: u64,
     drawn: u64,
     last_frame_drawn: u64,
+    last_frame_dispatched: u64,
+    last_frame_dropped: u64,
     logged: std::time::Instant,
     /// When the frame before was presented, and the times between
     /// presents since the last logged line, in microseconds
@@ -201,6 +208,8 @@ impl Meter {
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
             last_frame_drawn: crate::draw::drawn(),
+            last_frame_dispatched: crate::draw::dispatched(),
+            last_frame_dropped: crate::draw::dropped_now(),
             logged: now,
             presented: None,
             intervals: Vec::new(),
@@ -253,12 +262,29 @@ impl Meter {
             self.intervals.push(us);
         }
         let hitch_thresh = hitch_threshold_us();
-        if hitch_thresh > 0 {
+        let bench_on = crate::bench::enabled();
+        if hitch_thresh > 0 || bench_on {
             let b = HITCH_US.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
             let now_drawn = crate::draw::drawn();
             let frame_draws = now_drawn.saturating_sub(self.last_frame_drawn);
             self.last_frame_drawn = now_drawn;
-            if let Some(us) = interval_us
+            if bench_on {
+                let now_dispatched = crate::draw::dispatched();
+                let frame_dispatches = now_dispatched.saturating_sub(self.last_frame_dispatched);
+                self.last_frame_dispatched = now_dispatched;
+                let now_dropped = crate::draw::dropped_now();
+                let frame_dropped = now_dropped.saturating_sub(self.last_frame_dropped);
+                self.last_frame_dropped = now_dropped;
+                crate::bench::record_frame(
+                    interval_us,
+                    frame_draws,
+                    frame_dispatches,
+                    frame_dropped,
+                    b,
+                );
+            }
+            if hitch_thresh > 0
+                && let Some(us) = interval_us
                 && u64::from(us) >= hitch_thresh
             {
                 let ms = |v: u64| v as f64 / 1000.0;

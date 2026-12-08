@@ -4746,12 +4746,20 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
             );
         }
         // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
+        let t_win = if crate::list::thin::thin_stall_threshold_us() > 0 {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         let mapped = window_mapped_for(len);
         let is_mapped = mapped.is_some();
         let (buffer, data) = match mapped {
             Some(made) => made,
             None => host()?.shared_buffer(crate::hostmem::Pool::Copies, len)?,
         };
+        if let Some(t) = t_win {
+            crate::list::thin::note_shadow_win(t.elapsed().as_micros() as u64);
+        }
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };

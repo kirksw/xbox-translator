@@ -137,7 +137,28 @@ pub fn load_mods() {
         }
     }
 
+    // Load .dll mods before .asi plugins so if ViceHook.dll loads successfully,
+    // we skip direct loading of .asi files in ViceHook's folder (ViceHook loads them itself).
+    dlls.sort_by_key(|p| {
+        p.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("asi"))
+    });
+    let mut vicehook_dirs: Vec<PathBuf> = Vec::new();
+
     for dll in dlls {
+        if dll
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("asi"))
+            && dll
+                .parent()
+                .is_some_and(|dir| vicehook_dirs.iter().any(|vd| vd == dir))
+        {
+            tracing::info!(
+                path = %dll.display(),
+                "skipping direct .asi load: ViceHook.dll loaded in same directory owns .asi plugins"
+            );
+            continue;
+        }
         let name = dll
             .file_stem()
             .map(|n| n.to_string_lossy().into_owned())
@@ -146,6 +167,11 @@ pub fn load_mods() {
             Ok(()) => {
                 tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
                 eprintln!("Mod {name} loaded ({}).", dll.display());
+                if name.eq_ignore_ascii_case("vicehook")
+                    && let Some(dir) = dll.parent()
+                {
+                    vicehook_dirs.push(dir.to_path_buf());
+                }
             }
             Err(code) => {
                 tracing::warn!(mod_name = %name, path = %dll.display(), error = code, "mod failed to load");

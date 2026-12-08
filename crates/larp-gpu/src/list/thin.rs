@@ -9,9 +9,130 @@
 //! translation off the title's critical path.
 
 use super::*;
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Instant;
+
+/// Threshold in microseconds above which a `larp-thin-*` chunk translation
+/// logs a `thin_stall:` sub-cause breakdown (`LARP_THIN_STALL_MS`, default `0` / off).
+#[inline]
+pub(crate) fn thin_stall_threshold_us() -> u64 {
+    static THRESHOLD: OnceLock<u64> = OnceLock::new();
+    *THRESHOLD.get_or_init(|| match std::env::var("LARP_THIN_STALL_MS") {
+        Ok(v) => match v.trim().parse::<f64>() {
+            Ok(ms) if ms <= 0.0 => 0,
+            Ok(ms) if ms.is_finite() => (ms * 1000.0).round() as u64,
+            _ => 0,
+        },
+        Err(_) => 0,
+    })
+}
+
+#[derive(Clone, Copy, Default)]
+struct ThinStallAcc {
+    pso_wait_us: u64,
+    pso_waits: u32,
+    take_chunk_us: u64,
+    chunk_allocs: u32,
+    shadow_win_us: u64,
+    shadow_allocs: u32,
+    max_op: u64,
+    max_op_us: u64,
+}
+
+thread_local! {
+    static THIN_STALL_ACC: Cell<ThinStallAcc> = const { Cell::new(ThinStallAcc {
+        pso_wait_us: 0,
+        pso_waits: 0,
+        take_chunk_us: 0,
+        chunk_allocs: 0,
+        shadow_win_us: 0,
+        shadow_allocs: 0,
+        max_op: 0,
+        max_op_us: 0,
+    }) };
+}
+
+#[inline]
+pub(crate) fn note_pso_wait(us: u64) {
+    if us > 0 && thin_stall_threshold_us() > 0 {
+        THIN_STALL_ACC.with(|c| {
+            let mut a = c.get();
+            a.pso_wait_us += us;
+            a.pso_waits += 1;
+            c.set(a);
+        });
+    }
+}
+
+#[inline]
+pub(crate) fn note_take_chunk(us: u64) {
+    if us > 0 && thin_stall_threshold_us() > 0 {
+        THIN_STALL_ACC.with(|c| {
+            let mut a = c.get();
+            a.take_chunk_us += us;
+            a.chunk_allocs += 1;
+            c.set(a);
+        });
+    }
+}
+
+#[inline]
+pub(crate) fn note_shadow_win(us: u64) {
+    if us > 0 && thin_stall_threshold_us() > 0 {
+        THIN_STALL_ACC.with(|c| {
+            let mut a = c.get();
+            a.shadow_win_us += us;
+            a.shadow_allocs += 1;
+            c.set(a);
+        });
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn thread_cpu_us() -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut c, mut e, mut k, mut u) = (z, z, z, z);
+    // SAFETY: current thread handle and four valid out pointers.
+    if unsafe { GetThreadTimes(GetCurrentThread(), &mut c, &mut e, &mut k, &mut u) } == 0 {
+        return 0;
+    }
+    let ft = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+    (ft(k) + ft(u)) / 10
+}
+
+#[cfg(not(windows))]
+pub(crate) fn thread_cpu_us() -> u64 {
+    0
+}
+
+fn op_name(op: u64) -> &'static str {
+    match op {
+        OP_RESET => "RESET",
+        OP_CLOSE => "CLOSE",
+        OP_UPLOAD => "UPLOAD",
+        OP_DRAW => "DRAW",
+        OP_DRAW_INDEXED => "DRAW_INDEXED",
+        OP_DISPATCH => "DISPATCH",
+        OP_DISPATCH_X => "DISPATCH_X",
+        OP_DISPATCH_MESH => "DISPATCH_MESH",
+        OP_DISPATCH_MESH_X => "DISPATCH_MESH_X",
+        OP_EXECUTE_INDIRECT => "EXECUTE_INDIRECT",
+        OP_COPY_BUFFER_REGION => "COPY_BUF",
+        OP_COPY_TEXTURE_REGION => "COPY_TEX",
+        OP_COPY_RESOURCE => "COPY_RES",
+        OP_COPY_MEMORY => "COPY_MEM",
+        OP_RESOLVE => "RESOLVE",
+        OP_BARRIER => "BARRIER",
+        OP_BARRIER_GROUPS => "BARRIER_GROUPS",
+        OP_EXTERNAL => "EXTERNAL",
+        _ => "OTHER",
+    }
+}
 
 use crate::descriptor::RtvRecord;
 use crate::draw::{IndexView, VertexView};
@@ -289,22 +410,59 @@ impl Recording {
     }
 
     fn run(&self) {
+        let stall_thresh = thin_stall_threshold_us();
         loop {
-            let (chunk, back) = {
+            let t_back = if stall_thresh > 0 { Some(Instant::now()) } else { None };
+            let (chunk, back, back_us) = {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
                     return;
                 };
+                let mut bus = 0u64;
                 if inner.back == 0 {
                     inner.back = back_list(self.kind) as usize;
+                    if let Some(tb) = t_back {
+                        bus = tb.elapsed().as_micros() as u64;
+                    }
                 }
-                (chunk, inner.back as This)
+                (chunk, inner.back as This, bus)
+            };
+            let (t_wall, cpu0) = if stall_thresh > 0 {
+                THIN_STALL_ACC.with(|c| c.set(ThinStallAcc::default()));
+                (Some(Instant::now()), thread_cpu_us())
+            } else {
+                (None, 0)
             };
             #[cfg(not(test))]
             let closed = translate(back, &chunk, || self.abandoned.load(Acquire));
             #[cfg(test)]
             let closed = tests::translate(back, &chunk, || self.abandoned.load(Acquire));
+            if let Some(tw) = t_wall {
+                let wall_us = tw.elapsed().as_micros() as u64 + back_us;
+                if wall_us >= stall_thresh {
+                    let cpu_us = thread_cpu_us().saturating_sub(cpu0);
+                    let a = THIN_STALL_ACC.with(Cell::get);
+                    let worker = std::thread::current();
+                    let wname = worker.name().unwrap_or("larp-thin");
+                    tracing::info!(
+                        "thin_stall: {wname} wall={:.1}ms cpu={:.1}ms words={} closed={} | pso_wait={:.1}ms({}) take_chunk={:.1}ms({}) shadow_win={:.1}ms({}) back_list={:.1}ms | max_op={}({:.1}ms)",
+                        wall_us as f64 / 1000.0,
+                        cpu_us as f64 / 1000.0,
+                        chunk.len(),
+                        closed,
+                        a.pso_wait_us as f64 / 1000.0,
+                        a.pso_waits,
+                        a.take_chunk_us as f64 / 1000.0,
+                        a.chunk_allocs,
+                        a.shadow_win_us as f64 / 1000.0,
+                        a.shadow_allocs,
+                        back_us as f64 / 1000.0,
+                        op_name(a.max_op),
+                        a.max_op_us as f64 / 1000.0,
+                    );
+                }
+            }
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             inner.translated += 1;
@@ -1178,10 +1336,13 @@ extern "system" fn thin_sync_wait(this: This, flags: u32, control: u32, address:
 /// Replays one chunk of thin packets onto the backing `List`.
 #[cfg(not(test))]
 fn translate(list: This, stream: &[u64], abandoned: impl Fn() -> bool) -> bool {
+    let stall_on = thin_stall_threshold_us() > 0;
     let mut i = 0usize;
     let mut calls = 0u64;
     let mut closed = false;
     let mut skip = abandoned();
+    let mut max_op = 0u64;
+    let mut max_op_us = 0u64;
     while i < stream.len() {
         let hdr = stream[i];
         let op = hdr & 0xffff;
@@ -1192,6 +1353,30 @@ fn translate(list: This, stream: &[u64], abandoned: impl Fn() -> bool) -> bool {
         if calls & 63 == 0 {
             skip = abandoned();
         }
+        let op_t0 = if stall_on && matches!(
+            op,
+            OP_RESET
+                | OP_CLOSE
+                | OP_DRAW
+                | OP_DRAW_INDEXED
+                | OP_DISPATCH
+                | OP_DISPATCH_X
+                | OP_DISPATCH_MESH
+                | OP_DISPATCH_MESH_X
+                | OP_EXECUTE_INDIRECT
+                | OP_COPY_BUFFER_REGION
+                | OP_COPY_TEXTURE_REGION
+                | OP_COPY_RESOURCE
+                | OP_COPY_MEMORY
+                | OP_RESOLVE
+                | OP_BARRIER
+                | OP_BARRIER_GROUPS
+                | OP_EXTERNAL
+        ) {
+            Some(Instant::now())
+        } else {
+            None
+        };
         if op == OP_UPLOAD {
             // SAFETY: boxed `Vec<u8>` allocated by `thin_allocate_upload`, named once.
             let chunk = *unsafe { Box::from_raw(w[0] as *mut Vec<u8>) };
@@ -1205,6 +1390,13 @@ fn translate(list: This, stream: &[u64], abandoned: impl Fn() -> bool) -> bool {
             let work = *unsafe { Box::from_raw(w[0] as *mut External) };
             if !skip {
                 super::with_state(list, work);
+            }
+            if let Some(t0) = op_t0 {
+                let us = t0.elapsed().as_micros() as u64;
+                if us > max_op_us {
+                    max_op_us = us;
+                    max_op = op;
+                }
             }
             continue;
         }
@@ -1415,6 +1607,21 @@ fn translate(list: This, stream: &[u64], abandoned: impl Fn() -> bool) -> bool {
             OP_SYNC_WAIT => super::sync_wait(list, w[0] as u32, (w[0] >> 32) as u32, w[1], w[2]),
             _ => {}
         }
+        if let Some(t0) = op_t0 {
+            let us = t0.elapsed().as_micros() as u64;
+            if us > max_op_us {
+                max_op_us = us;
+                max_op = op;
+            }
+        }
+    }
+    if stall_on && max_op_us > 0 {
+        THIN_STALL_ACC.with(|c| {
+            let mut a = c.get();
+            a.max_op = max_op;
+            a.max_op_us = max_op_us;
+            c.set(a);
+        });
     }
     closed
 }

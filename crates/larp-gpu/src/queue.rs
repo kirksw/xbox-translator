@@ -852,7 +852,7 @@ fn submit_worker() {
                     backs.clear();
                     {
                         let _zone = larp_tracy::zone!("thin: wait for list translation");
-                        let t_wait = (crate::host::present::hitch_threshold_us() > 0).then(std::time::Instant::now);
+                        let t_wait = crate::host::present::hitch_collecting().then(std::time::Instant::now);
                         recordings[i].wait();
                         if let Some(t) = t_wait {
                             crate::host::present::hitch_add(
@@ -1348,7 +1348,7 @@ extern "system" fn present(
     // still held a submission at a present" (once).
     // Drain any async-submitted `Execute` / `Signal` / `Wait` ops before
     // releasing held queues and presenting this frame.
-    let hitch_on = crate::host::present::hitch_threshold_us() > 0;
+    let hitch_on = crate::host::present::hitch_collecting();
     let t_drain = hitch_on.then(std::time::Instant::now);
     drain_submit_line();
     if let Some(t) = t_drain {
