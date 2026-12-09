@@ -200,6 +200,38 @@ pub const USER_QUAD_MASK: u32 = 0x109;
 /// same rows read at an unknown row are always right.
 pub const USER_ZERO: u32 = 0x10a;
 
+#[cfg(test)]
+thread_local! {
+    /// While set ([`recording`]): the `dx.op` calls a translation on this
+    /// thread emits, by name, and its handles' properties, in order.
+    static RECORDED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn record(what: impl FnOnce() -> String) {
+    RECORDED.with(|r| {
+        if let Some(all) = r.borrow_mut().as_mut() {
+            all.push(what());
+        }
+    });
+}
+
+/// Runs `f`, and gives what it emitted ([`RECORDED`]) with its result.
+#[cfg(test)]
+pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    struct Reset(Option<Vec<String>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            RECORDED.with(|r| *r.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = RECORDED.with(|r| r.borrow_mut().replace(Vec::new()));
+    let _guard = Reset(prev);
+    let out = f();
+    let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
+    (out, all)
+}
+
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
@@ -456,6 +488,8 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        #[cfg(test)]
+        record(|| name.to_owned());
         // A buffer offset or element index stays below 2 GiB of bytes.
         // Offsets the title computes from data wrap to near 2^32 (a record
         // before the first, `(x - 1) * stride`); the console reads zeros
@@ -651,6 +685,8 @@ impl Shader {
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
+        #[cfg(test)]
+        record(|| format!("handle {props0:#x} {props1:#x}"));
         let p = [self.m.i32(props0), self.m.i32(props1)];
         let p = self.m.aggregate(self.t.props, &p);
         self.op(
