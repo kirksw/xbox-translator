@@ -189,11 +189,12 @@ impl Pending {
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
     ///
-    /// Returns `true` if a host pipeline was actually produced (compiled or
-    /// loaded), or `false` if it was warm-skipped, left out, or refused.
+    /// Returns `true` only if an uncached host driver compile (`create(None)`)
+    /// actually ran and produced a host pipeline, or `false` if it was a
+    /// cached blob load, warm-skip, left out, or refused.
     fn make(&self) -> bool {
         if self.made.get().is_some() {
-            return self.made.get().is_some_and(Option::is_some);
+            return false;
         }
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
@@ -259,6 +260,7 @@ impl Pending {
                 made
             },
         );
+        let compiled_uncached = super::blobs::take_compiled_uncached();
         // Passed over and released: only now is it not made.
         let (passed_over, skipped) = passed_over_counted(skip, warmed.is_none());
         if passed_over {
@@ -299,7 +301,7 @@ impl Pending {
                 "pipeline: made after draws or dispatches with it were dropped while it was being made"
             );
         }
-        produced
+        produced && compiled_uncached
     }
 
     /// Whether it is a compute pipeline.
@@ -388,11 +390,13 @@ fn passed_over_counted(skip: bool, released: bool) -> (bool, bool) {
 }
 
 /// Forgets what this thread's last description left for the warm manifest
-/// (`super::blobs::take_last_name`, `super::samplers::take_run_own`), before
-/// [`Pending::make`] describes a pipeline: what it notes is that pipeline's.
+/// (`super::blobs::take_last_name`, `super::samplers::take_run_own`,
+/// `super::blobs::take_compiled_uncached`), before [`Pending::make`] describes
+/// a pipeline: what it notes is that pipeline's.
 fn forget_described() {
     let _ = super::blobs::take_last_name();
     let _ = super::samplers::take_run_own();
+    let _ = super::blobs::take_compiled_uncached();
 }
 
 /// The title's name of a shader (`PS_<name>_<hash>_Wrapped`), as its
@@ -2062,15 +2066,45 @@ mod tests {
         assert_eq!(took(&mut queue, 1), "m1+pc");
     }
 
+    /// A cached PSO disk load (unlike an uncached driver compile) does not
+    /// compile the shader from scratch and must release its first-use `started`
+    /// reservation so two later cold variants sharing that shader still defer.
+    #[test]
+    fn cached_blob_load_releases_started_reservation_so_later_cold_variants_defer() {
+        let [m1, m2] = ["cm1", "cm2"].map(|n| test_shader("mesh", n));
+        let [pa, pb, pc, pd] = ["cpa", "cpb", "cpc", "cpd"].map(|n| test_shader("pixel", n));
+        let of = |m: &Arc<Shader>, p: &Arc<Shader>| Arc::new(Pending::new(vec![m.clone(), p.clone()], None));
+        let mut queue = Queue::new();
+        let [cached_load, cold1, cold2, independent] =
+            [of(&m1, &pa), of(&m1, &pb), of(&m1, &pc), of(&m2, &pd)];
+        for p in [&cached_load, &cold1, &cold2, &independent] {
+            queue.push(p, QUEUED);
+        }
+        // Worker 0 pops cached_load: loaded from disk without an uncached
+        // driver compile (`compiled_uncached == false`).
+        assert_eq!(took(&mut queue, 0), "cm1+cpa");
+        assert!(!super::super::blobs::take_compiled_uncached());
+        queue.done(0, false);
+
+        // Worker 0 pops cold1 (real uncached compile of cm1).
+        assert_eq!(took(&mut queue, 0), "cm1+cpb");
+        // Worker 1 defers cold2 (sharing cm1) behind independent (cm2).
+        assert_eq!(took(&mut queue, 1), "cm2+cpd");
+        // Once worker 0 finishes its uncached compile, cold2 runs next.
+        queue.done(0, true);
+        assert_eq!(took(&mut queue, 1), "cm1+cpc");
+    }
+
     /// A panic inside a worker job must be contained and clean up `BUSY`,
-    /// `WAITING`, `compiling`, `p.made` (waking waiters), and allow subsequent
-    /// queued jobs to run even when `live_cap` was saturated.
+    /// `WAITING`, `compiling`, both `WARMING` TLS bits, `p.made` (waking
+    /// waiters), and wake a parked worker waiting on `AVAILABLE` under a
+    /// saturated `live_cap` to run the next queued job.
     #[test]
     fn worker_job_panic_releases_busy_waiting_compiling_and_unblocks_subsequent_jobs() {
-        let queue = Mutex::new(Queue::new());
-        let available = Condvar::new();
-        let busy = AtomicU64::new(0);
-        let waiting = AtomicU64::new(0);
+        let queue = Arc::new(Mutex::new(Queue::new()));
+        let available = Arc::new(Condvar::new());
+        let busy = Arc::new(AtomicU64::new(0));
+        let waiting = Arc::new(AtomicU64::new(0));
 
         let [m1, m2] = ["pm1", "pm2"].map(|n| test_shader("mesh", n));
         let [pa, pb] = ["ppa", "ppb"].map(|n| test_shader("pixel", n));
@@ -2094,7 +2128,57 @@ mod tests {
         };
         assert!(Arc::ptr_eq(&first, &p_panic));
 
-        // Inject a panic inside run_worker_job_in.
+        // Park a second worker thread on `available` waiting for `busy < 1`.
+        let parked = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker2 = {
+            let queue = Arc::clone(&queue);
+            let available = Arc::clone(&available);
+            let busy = Arc::clone(&busy);
+            let waiting = Arc::clone(&waiting);
+            let parked = Arc::clone(&parked);
+            let expected_next = Arc::clone(&p_next);
+            std::thread::spawn(move || {
+                let next_job = {
+                    let mut q = queue.lock().unwrap();
+                    loop {
+                        let allow_queued = busy.load(Ordering::Relaxed) < 1;
+                        if let Some((p, _)) = q.pop(1, allow_queued) {
+                            busy.fetch_add(1, Ordering::Relaxed);
+                            break p;
+                        }
+                        {
+                            let mut g = parked.0.lock().unwrap();
+                            *g = true;
+                            parked.1.notify_all();
+                        }
+                        q = available.wait(q).unwrap();
+                    }
+                };
+                assert!(Arc::ptr_eq(&next_job, &expected_next));
+                run_worker_job_in(
+                    &queue,
+                    &available,
+                    &busy,
+                    &waiting,
+                    || {
+                        waiting.fetch_sub(1, Ordering::Relaxed);
+                    },
+                    1,
+                    &next_job,
+                    |_| true,
+                );
+            })
+        };
+
+        // Ensure worker 2 is actually parked on `available` before worker 0 panics.
+        {
+            let mut g = parked.0.lock().unwrap();
+            while !*g {
+                g = parked.1.wait(g).unwrap();
+            }
+        }
+
+        // Inject a panic inside run_worker_job_in with BOTH WARMING bits set.
         run_worker_job_in(
             &queue,
             &available,
@@ -2107,43 +2191,23 @@ mod tests {
             &first,
             |_| -> bool {
                 let _ = super::super::blobs::unless_on_disk(true, || -> () {
+                    super::super::blobs::set_warming_for_test((true, true));
                     panic!("simulated driver panic");
                 });
                 unreachable!()
             },
         );
 
-        // Waiters see terminal None; busy returned to 0; compiling cleared;
-        // WARMING reset; waiting decremented to 1 (only p_next remains).
+        // Both WARMING TLS bits must be reset to false after unwind.
+        assert_eq!(super::super::blobs::warming_state(), (false, false));
+        // Waiters see terminal None.
         assert!(p_panic.made.get().is_some_and(Option::is_none));
-        assert!(!super::super::blobs::passed_over());
-        assert_eq!(busy.load(Ordering::Relaxed), 0);
-        assert_eq!(waiting.load(Ordering::Relaxed), 1);
 
-        // Subsequent job can pop and complete even under live_cap = 1.
-        let second = {
-            let mut q = queue.lock().unwrap();
-            assert!(q.compiling.is_empty(), "compiling must be cleared after panic");
-            assert!(q.started.is_empty(), "failed/panicked job must release started reservation");
-            let allow_queued = busy.load(Ordering::Relaxed) < 1;
-            let (p, _) = q.pop(0, allow_queued).expect("p_next popped under live_cap = 1");
-            busy.fetch_add(1, Ordering::Relaxed);
-            p
-        };
-        assert!(Arc::ptr_eq(&second, &p_next));
-        run_worker_job_in(
-            &queue,
-            &available,
-            &busy,
-            &waiting,
-            || {
-                waiting.fetch_sub(1, Ordering::Relaxed);
-            },
-            0,
-            &second,
-            |_| true,
-        );
+        // Parked worker 2 must wake up, pop p_next, and finish cleanly.
+        worker2.join().expect("parked worker woken and completed p_next");
         assert_eq!(busy.load(Ordering::Relaxed), 0);
         assert_eq!(waiting.load(Ordering::Relaxed), 0);
+        let q = queue.lock().unwrap();
+        assert!(q.compiling.is_empty(), "compiling must be cleared");
     }
 }

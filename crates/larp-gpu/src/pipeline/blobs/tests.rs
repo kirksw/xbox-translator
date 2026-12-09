@@ -410,3 +410,21 @@ fn retained_cap_reads_megabytes_with_a_default() {
     assert_eq!(retained_cap(Some("0")), 0);
     assert_eq!(retained_cap(Some(&u64::MAX.to_string())), u64::MAX);
 }
+
+
+#[test]
+fn compiled_uncached_is_true_only_for_uncached_driver_compiles() {
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+    let store = Store::new(&scratch.0, Scope::NativeWindows(None), CAP);
+    let _ = take_compiled_uncached();
+    // Cold miss -> uncached compile (`create(None)`).
+    assert!(!driver.request(&store, BLOB_A, false));
+    driver.assert_calls(&[Call::Compiled]);
+    assert!(take_compiled_uncached(), "uncached compile must set compiled_uncached");
+    assert!(!take_compiled_uncached(), "taken");
+    // Cached load (`create(Some(blob))` accepted) -> NOT an uncached compile.
+    assert!(!driver.request(&store, BLOB_A, false));
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+    assert!(!take_compiled_uncached(), "cached blob load must not set compiled_uncached");
+}

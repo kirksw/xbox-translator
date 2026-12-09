@@ -437,6 +437,26 @@ thread_local! {
     /// The name of the pipeline [`pipeline`] was last asked for on this
     /// thread ([`take_last_name`]).
     static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// Whether [`pipeline`] performed an uncached driver compile (`create(None)`)
+    /// on this thread since [`take_compiled_uncached`] (false for cached blob
+    /// loads, pass-overs, and failures).
+    static COMPILED_UNCACHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether [`pipeline`] performed an uncached driver compile on this thread
+/// since the last call, taken (reset to `false`).
+pub(crate) fn take_compiled_uncached() -> bool {
+    COMPILED_UNCACHED.replace(false)
+}
+
+#[cfg(test)]
+pub(crate) fn warming_state() -> (bool, bool) {
+    WARMING.get()
+}
+
+#[cfg(test)]
+pub(crate) fn set_warming_for_test(state: (bool, bool)) {
+    WARMING.set(state);
 }
 
 /// The name on disk of the pipeline [`pipeline`] was last asked for on this
@@ -678,6 +698,7 @@ fn pipeline_in<T>(
         let _call = call("make", name);
         create(None)?
     };
+    COMPILED_UNCACHED.set(true);
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
