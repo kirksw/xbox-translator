@@ -1309,13 +1309,34 @@ mod elements_tests {
     /// A state with one input element per record: `[semantic_index, format,
     /// input_slot, aligned_byte_offset, input_slot_class, instance_data_step_rate]`.
     fn state_with(fields: &[[u32; 6]]) -> GraphicsState {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_INPUT_CLASSIFICATION, D3D12_INPUT_ELEMENT_DESC,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        use windows::core::PCSTR;
+
         let names: Vec<_> = fields
             .iter()
             .map(|f| std::ffi::CString::new(format!("SEM{}", f[0])).unwrap())
             .collect();
-        let mut graphics = GraphicsState::default();
-        graphics.set_input_layout(names, fields.iter().copied());
-        graphics
+        let inputs = names
+            .iter()
+            .zip(fields)
+            .map(|(name, f)| D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(name.as_ptr().cast()),
+                SemanticIndex: f[0],
+                Format: DXGI_FORMAT(f[1] as i32),
+                InputSlot: f[2],
+                AlignedByteOffset: f[3],
+                InputSlotClass: D3D12_INPUT_CLASSIFICATION(f[4] as i32),
+                InstanceDataStepRate: f[5],
+            })
+            .collect();
+        GraphicsState {
+            inputs,
+            names,
+            ..GraphicsState::default()
+        }
     }
 
     const PER_VERTEX: u32 = 0;
