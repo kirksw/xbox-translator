@@ -224,9 +224,12 @@ fn replacements() {
     shader_inputs(&shaders, &mut include);
     // The compiler is an input like an include: an output older than the
     // compiler is rebuilt, and switching DXC / PATH to a different (even older)
-    // compiler binary invalidates all outputs via `.dxc-stamp`.
+    // compiler binary invalidates all outputs via a sibling `.dxc-stamp` file
+    // outside `target/shader-replace/` so `larp_gpu::shader_replace` never sees
+    // it as an unknown file in the replacement directory.
+    let _ = std::fs::remove_file(out.join(".dxc-stamp"));
     let compiler_id = dxc_path::compiler_identity(&compiler);
-    let stamp_path = out.join(".dxc-stamp");
+    let stamp_path = out.with_file_name("shader-replace.dxc-stamp");
     let compiler_changed = compiler_id
         .as_deref()
         .is_some_and(|id| !dxc_path::stamp_matches(&stamp_path, id));
