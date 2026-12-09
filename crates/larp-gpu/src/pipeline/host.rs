@@ -303,7 +303,9 @@ impl GraphicsState {
                     e.AlignedByteOffset
                 };
                 let bytes = crate::resource::element(format).map_or(0, |(b, _)| b as u32);
-                next[slot] = offset + bytes;
+                // Saturating: a catalog record can name an offset near
+                // u32::MAX, which wrapped (or panicked in debug) here.
+                next[slot] = offset.saturating_add(bytes);
                 Input {
                     slot: slot as u32,
                     offset,
@@ -1297,5 +1299,50 @@ fn root_signature(
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+    }
+}
+
+#[cfg(test)]
+mod elements_tests {
+    use super::GraphicsState;
+
+    /// A state with one input element per record: `[semantic_index, format,
+    /// input_slot, aligned_byte_offset, input_slot_class, instance_data_step_rate]`.
+    fn state_with(fields: &[[u32; 6]]) -> GraphicsState {
+        let names: Vec<_> = fields
+            .iter()
+            .map(|f| std::ffi::CString::new(format!("SEM{}", f[0])).unwrap())
+            .collect();
+        let mut graphics = GraphicsState::default();
+        graphics.set_input_layout(names, fields.iter().copied());
+        graphics
+    }
+
+    const PER_VERTEX: u32 = 0;
+
+    #[test]
+    fn elements_keeps_the_offsets_of_valid_records() {
+        let graphics = state_with(&[
+            [0, 41, 0, 16, PER_VERTEX, 0],
+            [1, 41, 0, u32::MAX, PER_VERTEX, 0],
+        ]);
+        let elements = graphics.elements();
+        assert_eq!(elements.len(), 2);
+        assert_eq!(elements[0].offset, 16);
+        assert_eq!(elements[1].offset, 20);
+        assert_eq!(elements[0].slot, 0);
+        assert_eq!(elements[1].slot, 0);
+    }
+
+    #[test]
+    fn elements_saturates_the_running_offset_near_u32_max() {
+        let graphics = state_with(&[
+            [0, 41, 0, u32::MAX - 1, PER_VERTEX, 0],
+            [1, 41, 0, u32::MAX, PER_VERTEX, 0],
+        ]);
+        let elements = graphics.elements();
+        assert_eq!(elements.len(), 2);
+        assert_eq!(elements[0].offset, u32::MAX - 1);
+        assert_eq!(elements[1].offset, u32::MAX);
     }
 }
