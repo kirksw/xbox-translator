@@ -160,13 +160,14 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         tracing::warn!(path = name, %error, "dstorage: opening a file failed");
         return from_win32(&error);
     }
-    tracing::debug!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    let seeks = seek_penalty(&file);
+    tracing::debug!(path = name, iid = iid_text(iid), seek_penalty = ?seeks, "dstorage: file opened");
     let id = store::FileId::of(&name, &file);
     let file = Instance::create(
         Object::new("dstorage file", &FILE_VTABLE),
-        File::new(file, id),
+        File::new(file, seeks, id),
     );
     put(out, file)
 }
@@ -329,24 +330,38 @@ enum Io {
 }
 
 impl Io {
-    fn chosen() -> Io {
-        static CHOSEN: OnceLock<Io> = OnceLock::new();
+    /// Explicit `LARP_DSTORAGE_IO` override, or `None` for automatic
+    /// selection (`Io::Handles` on drives without a seek penalty, `Io::One`
+    /// otherwise).
+    fn chosen() -> Option<Io> {
+        static CHOSEN: OnceLock<Option<Io>> = OnceLock::new();
         *CHOSEN.get_or_init(|| {
             let io = match std::env::var("LARP_DSTORAGE_IO").as_deref().map(str::trim) {
-                Ok(v) if v.eq_ignore_ascii_case("handles") => Io::Handles,
-                Ok(v) if v.eq_ignore_ascii_case("overlapped") => Io::Overlapped,
-                Ok(v) if v.eq_ignore_ascii_case("direct") => Io::Direct,
-                _ => Io::One,
+                Ok(v) if v.eq_ignore_ascii_case("one") => Some(Io::One),
+                Ok(v) if v.eq_ignore_ascii_case("handles") => Some(Io::Handles),
+                Ok(v) if v.eq_ignore_ascii_case("overlapped") => Some(Io::Overlapped),
+                Ok(v) if v.eq_ignore_ascii_case("direct") => Some(Io::Direct),
+                _ => None,
             };
-            tracing::info!(?io, "dstorage: how files are read (LARP_DSTORAGE_IO: one, handles, overlapped, direct)");
+            tracing::info!(
+                io = ?io,
+                "dstorage: how files are read (LARP_DSTORAGE_IO: auto, one, handles, overlapped, direct)"
+            );
             io
         })
+    }
+
+    /// Automatic mode for a drive's seek penalty: per-worker handles on drives
+    /// known not to seek (NVMe/SSD), single serialized handle otherwise.
+    fn default_for(seeks: Option<bool>) -> Io {
+        if seeks == Some(false) { Io::Handles } else { Io::One }
     }
 }
 
 impl File {
-    fn new(file: std::fs::File, id: Option<store::FileId>) -> File {
-        File::with_io(file, id, Io::chosen())
+    fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> File {
+        let io = Io::chosen().unwrap_or_else(|| Io::default_for(seeks));
+        File::with_io(file, id, io)
     }
 
     fn with_io(file: std::fs::File, id: Option<store::FileId>, io: Io) -> File {
@@ -447,7 +462,7 @@ fn reopen(file: &std::fs::File, flags: u32) -> Option<std::fs::File> {
     let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     // SAFETY: a file we hold open.
     let handle = unsafe { ReOpenFile(file.as_raw_handle(), GENERIC_READ, share, flags) };
-    if handle == INVALID_HANDLE_VALUE {
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
         tracing::warn!(
             error = %std::io::Error::last_os_error(),
             flags,
@@ -457,6 +472,87 @@ fn reopen(file: &std::fs::File, flags: u32) -> Option<std::fs::File> {
     }
     // SAFETY: a handle just opened, ours alone.
     Some(unsafe { std::fs::File::from_raw_handle(handle) })
+}
+
+/// Whether the drive under `file` pays for seeks (a spinning disk), where
+/// reads side by side could cost more seeks than they save. `None` if the
+/// host can't tell.
+fn seek_penalty(file: &std::fs::File) -> Option<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING,
+        VOLUME_NAME_GUID,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+        STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
+    };
+    // `\\?\Volume{...}\the\path`: the volume is the part before the 4th `\`.
+    let mut path = vec![0u16; 512];
+    loop {
+        // SAFETY: `path` holds `path.len()` characters.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                path.as_mut_ptr(),
+                path.len() as u32,
+                VOLUME_NAME_GUID,
+            )
+        } as usize;
+        match n {
+            0 => return None,
+            n if n >= path.len() => path.resize(n + 1, 0),
+            n => break path.truncate(n),
+        }
+    }
+    let end = path
+        .iter()
+        .enumerate()
+        .filter(|&(_, &c)| c == u16::from(b'\\'))
+        .nth(3)?
+        .0;
+    path.truncate(end);
+    path.push(0);
+    // SAFETY: a NUL-terminated path; no access is asked, only queries.
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: a handle we just opened and nobody else owns; closed on drop.
+    let volume = unsafe { std::fs::File::from_raw_handle(handle) };
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+    let mut size = 0u32;
+    // SAFETY: both buffers are the sizes passed; the call is synchronous.
+    let ok = unsafe {
+        DeviceIoControl(
+            volume.as_raw_handle(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            size_of_val(&query) as u32,
+            (&raw mut answer).cast(),
+            size_of_val(&answer) as u32,
+            &mut size,
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0 && size as usize >= size_of_val(&answer)).then_some(answer.IncursSeekPenalty)
 }
 
 /// A read through a handle opened for overlapped reads, waited for.
@@ -2336,6 +2432,71 @@ mod queue_tests {
             }
         }
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn only_a_drive_known_not_to_seek_reads_side_by_side() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-seeks-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..64u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        for (seeks, side_by_side) in [(Some(false), true), (Some(true), false), (None, false)] {
+            let io = Io::default_for(seeks);
+            assert_eq!(io == Io::Handles, side_by_side, "{seeks:?}");
+            let state = File::with_io(std::fs::File::open(&path).unwrap(), None, io);
+            assert_eq!(state.other_handle().is_some(), side_by_side, "{seeks:?}");
+            let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+            let request = Request {
+                options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 16,
+                source: file.cast_const(), offset: 8, source_size: 16, intermediate_size: 0, tag: 0,
+                name: std::ptr::null(),
+            };
+            let mut out = [0u8; 16];
+            assert_eq!(read_from(&request, &mut out), Ok(()));
+            assert_eq!(out[..], bytes[8..24]);
+            release::<File>(file.cast());
+        }
+
+        // The real query, through `open_file`: the file starts the way
+        // `Io::default_for` says for whatever this drive answers (unless overridden).
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut raw = std::ptr::null_mut();
+        assert_eq!(open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), &mut raw), 0);
+        // SAFETY: just created and not shared.
+        let state = &unsafe { &*raw.cast::<Instance<File>>() }.state;
+        let expected = Io::chosen().unwrap_or_else(|| Io::default_for(seek_penalty(&state.file)));
+        assert_eq!(state.io, expected);
+        release::<File>(raw.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_reopened_reads_through_its_own_handle() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = std::env::temp_dir().join(format!("larp-dstorage-unshared-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..64u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let state = File::with_io(
+            std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap(),
+            None,
+            Io::Handles,
+        );
+        assert!(state.other_handle().is_none());
+
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        let request = |offset| Request {
+            options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 16,
+            source: file.cast_const(), offset, source_size: 16, intermediate_size: 0, tag: 0,
+            name: std::ptr::null(),
+        };
+        for _ in 0..2 {
+            let mut out = [0u8; 16];
+            assert_eq!(read_from(&request(48), &mut out), Ok(()));
+            assert_eq!(out[..], bytes[48..64]);
+            assert_eq!(read_from(&request(56), &mut out), Err(END_OF_FILE));
+        }
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
