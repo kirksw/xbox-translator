@@ -296,6 +296,15 @@ fn replacements() {
         }
     }
     if !jobs.is_empty() {
+        // Invalidate any previous compiler stamp before publishing new outputs:
+        // if this compile fails partway through after rewriting some `.dxil`
+        // files, switching back to the earlier compiler must not trust its old
+        // stamp and reuse mixed outputs.
+        if compiler_changed
+            && let Err(e) = dxc_path::invalidate_stamp(&stamp_path)
+        {
+            panic!("{}: {e}", stamp_path.display());
+        }
         // Every job runs in the pool (see `parallel_jobs`), largest first, so
         // the longest compiles never start last and run alone.
         jobs.sort_by_cached_key(|(from, ..)| std::cmp::Reverse(std::fs::metadata(from).map_or(0, |m| m.len())));

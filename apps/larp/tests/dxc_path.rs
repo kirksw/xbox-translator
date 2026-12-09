@@ -161,3 +161,42 @@ fn switching_to_an_older_compiler_invalidates_stamp() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn partial_compile_failure_invalidates_stamp_before_switching_back() {
+    let root = std::env::temp_dir().join(format!(
+        "larp-dxc-partial-fail-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after Unix epoch")
+            .as_nanos()
+    ));
+    let (dir_a, dir_b, out_dir) = (root.join("sdk-a"), root.join("sdk-b"), root.join("out"));
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let dxc_a = dir_a.join("dxc.exe");
+    let dxc_b = dir_b.join("dxc.exe");
+    std::fs::write(&dxc_a, b"dxc-a").unwrap();
+    std::fs::write(&dxc_b, b"dxc-b-v2").unwrap();
+    let id_a = dxc_path::compiler_identity(&dxc_a).expect("id A");
+    let id_b = dxc_path::compiler_identity(&dxc_b).expect("id B");
+    let stamp = out_dir.join(".dxc-stamp");
+
+    // 1. Build with compiler A succeeds and writes stamp A.
+    dxc_path::write_stamp(&stamp, &id_a).expect("write stamp A");
+    assert!(dxc_path::stamp_matches(&stamp, &id_a));
+
+    // 2. Switch to compiler B: mismatch triggers invalidate_stamp BEFORE writing any outputs.
+    assert!(!dxc_path::stamp_matches(&stamp, &id_b));
+    dxc_path::invalidate_stamp(&stamp).expect("invalidate stamp before B runs");
+    // Simulate B failing after partially rewriting outputs (so write_stamp(&stamp, &id_b) is NOT called).
+    assert!(!stamp.exists());
+
+    // 3. Switch back to compiler A: stamp is gone, so A must NOT skip recompiling B's partial outputs.
+    assert!(!dxc_path::stamp_matches(&stamp, &id_a));
+
+    let _ = std::fs::remove_dir_all(&root);
+}

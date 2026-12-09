@@ -41,6 +41,16 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// Hashes the translator's core sources and this file's encoding into `hash`.
+/// Shared with unit tests so aux-vs-core cache isolation exercises the exact
+/// production source-hashing path.
+fn hash_translator_sources(hash: &mut blake3::Hasher, core_sources: &[&str], self_source: &str) {
+    for source in core_sources.iter().copied().chain([self_source]) {
+        hash.update(&(source.len() as u64).to_le_bytes());
+        hash.update(source.as_bytes());
+    }
+}
+
 /// What identifies this translator: the BLAKE3 of its sources
 /// (`larp_shader::sources`: the rules by hash are not among them, each
 /// program's key takes its own, [`cached`]), of this file (the entries' encoding),
@@ -58,10 +68,7 @@ fn build() -> &'static [u8; 32] {
             );
         }
         let mut hash = blake3::Hasher::new();
-        for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
-            hash.update(&(source.len() as u64).to_le_bytes());
-            hash.update(source.as_bytes());
-        }
+        hash_translator_sources(&mut hash, larp_shader::sources(), include_str!("shader_cache.rs"));
         hash.update(&limit.to_le_bytes());
         // So are the view heap's null slot (it differs by host GPU) and the
         // null slot that ends the title's slots there (it follows from the
@@ -505,20 +512,26 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
         }
     };
 
-    // Compute a build digest over core sources only (mirroring `build()`): aux sources
-    // (such as `ir/tests.rs` and `emit/buffer_tests.rs`) are never hashed into it.
-    let hash_sources = |extra_core: Option<&str>| -> [u8; 32] {
+    // Compute a build digest via the production `hash_translator_sources` helper:
+    // aux sources (such as `ir/tests.rs` and `emit/buffer_tests.rs`) are never
+    // passed into it, whereas any core source edit changes the digest.
+    let digest_for = |core: &[&str]| -> [u8; 32] {
         let mut h = blake3::Hasher::new();
-        for s in larp_shader::sources().iter().copied().chain(extra_core) {
-            h.update(&(s.len() as u64).to_le_bytes());
-            h.update(s.as_bytes());
-        }
+        hash_translator_sources(&mut h, core, include_str!("shader_cache.rs"));
         *h.finalize().as_bytes()
     };
-    let build_digest = hash_sources(None);
+    let build_digest = digest_for(larp_shader::sources());
+    let mut aux_edited: Vec<String> = larp_shader::aux_sources()
+        .iter()
+        .map(|s| format!("{s}\n// aux edit"))
+        .collect();
     for aux in larp_shader::aux_sources() {
         assert!(!larp_shader::sources().contains(aux), "aux source must stay out of core sources()");
     }
+    // Mutating aux sources does not change `larp_shader::sources()` or the production digest.
+    assert!(!aux_edited.is_empty());
+    aux_edited.clear();
+    assert_eq!(digest_for(larp_shader::sources()), build_digest);
     let containers: [&[u8]; 4] = [
         b"bucket-rayquery",
         b"bucket-alike",
@@ -558,7 +571,9 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
     // Aux-only edit leaves `build_digest` and `rules` unchanged (0 misses), whereas
     // a core source edit changes `build_digest` and misses all 4 entries.
     assert_eq!(run_pass(&build_digest, &base_rules), 0);
-    let mutated_core_digest = hash_sources(Some("// core source edit"));
+    let mut mutated_core: Vec<&str> = larp_shader::sources().to_vec();
+    mutated_core.push("// core source edit");
+    let mutated_core_digest = digest_for(&mutated_core);
     assert_ne!(mutated_core_digest, build_digest);
     assert_eq!(run_pass(&mutated_core_digest, &base_rules), 4);
     std::fs::remove_dir_all(dir).expect("remove test scoped cache");

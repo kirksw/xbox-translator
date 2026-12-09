@@ -3445,29 +3445,62 @@ impl Module {
                 }
             }
             while let Some(q) = diamond_wl.pop() {
-                if !reached[q] || thread_next[q].is_some() {
+                if !reached[q] {
                     continue;
                 }
-                if let Some(Term::CondBr(_, a, b)) = self.blocks[q].term {
-                    let (ta, tb) = (dest[a], dest[b]);
-                    if ta == tb && self.blocks[ta].phis.is_empty() {
-                        self.blocks[q].term = Some(Term::Br(ta));
-                        pred_count[a] -= 1;
-                        pred_count[b] -= 1;
-                        pred_count[ta] += 1;
-                        round = true;
-                        any_changed = true;
-                        newly_trampolined(
-                            q,
-                            ta,
-                            &self.blocks,
-                            &reached,
-                            &mut thread_next,
-                            &mut dest,
-                            &mut preds,
-                            &mut diamond_wl,
-                        );
+                if thread_next[q].is_some() {
+                    // Propagate redirected destinations through empty unconditional
+                    // splitters/trampolines (`Ci -> Ti -> C(i+1)`) so splitter-connected
+                    // nested diamonds collapse in the same round.
+                    if let Some(Term::Br(dst)) = self.blocks[q].term {
+                        let new_dest = dest[dst];
+                        if new_dest != dest[q] && new_dest != q {
+                            dest[q] = new_dest;
+                            if !preds.is_empty() {
+                                diamond_wl.extend(preds[q].iter().copied());
+                            }
+                        }
                     }
+                    continue;
+                }
+                match self.blocks[q].term {
+                    Some(Term::CondBr(_, a, b)) => {
+                        let (ta, tb) = (dest[a], dest[b]);
+                        if ta == tb && self.blocks[ta].phis.is_empty() {
+                            self.blocks[q].term = Some(Term::Br(ta));
+                            pred_count[a] -= 1;
+                            pred_count[b] -= 1;
+                            pred_count[ta] += 1;
+                            round = true;
+                            any_changed = true;
+                            newly_trampolined(
+                                q,
+                                ta,
+                                &self.blocks,
+                                &reached,
+                                &mut thread_next,
+                                &mut dest,
+                                &mut preds,
+                                &mut diamond_wl,
+                            );
+                        }
+                    }
+                    Some(Term::Br(dst)) => {
+                        let ta = dest[dst];
+                        if ta != dst {
+                            newly_trampolined(
+                                q,
+                                ta,
+                                &self.blocks,
+                                &reached,
+                                &mut thread_next,
+                                &mut dest,
+                                &mut preds,
+                                &mut diamond_wl,
+                            );
+                        }
+                    }
+                    _ => {}
                 }
             }
 
@@ -6149,6 +6182,53 @@ mod cfg_phi_tests {
         assert!(
             rounds <= 3,
             "nested N={N} dead diamonds should collapse in <= 3 rounds, took {rounds}"
+        );
+        assert!(matches!(k.m.blocks[k.b].term, Some(Term::Ret)));
+        let reached = k.m.reached();
+        assert_eq!(reached.iter().filter(|&&r| r).count(), 1);
+    }
+
+    #[test]
+    fn simplify_cfg_collapses_splitter_connected_nested_dead_diamonds_in_linear_rounds() {
+        // Build N=200 nested dead diamonds separated by empty unconditional splitters
+        // where every C_{i+1} has 2 predecessors (blocking Step 2 coalescing):
+        //   entry:  CondBr(c, t[0], u[0])
+        //   t[i]:   Br(c_blk[i])
+        //   u[i]:   Br(c_blk[i])
+        //   c_blk[i]: CondBr(c, t[i+1], u[i+1])  for i < N-1
+        //   c_blk[N-1]: CondBr(c, exit, exit)
+        //   exit:   Ret
+        const N: usize = 200;
+        let mut k = kit();
+        let k0 = k.m.i32(0);
+        let cond_val = k.m.call(k.b, k.reads, vec![k0]);
+        let cond = k.m.cmp(k.b, pred::NE, cond_val, k0);
+        let mut t = Vec::with_capacity(N);
+        let mut u = Vec::with_capacity(N);
+        let mut c_blk = Vec::with_capacity(N);
+        for _ in 0..N {
+            t.push(k.m.new_block());
+            u.push(k.m.new_block());
+            c_blk.push(k.m.new_block());
+        }
+        let exit = k.m.new_block();
+        k.m.terminate(k.b, Term::CondBr(cond, t[0], u[0]));
+        for i in 0..N {
+            k.m.terminate(t[i], Term::Br(c_blk[i]));
+            k.m.terminate(u[i], Term::Br(c_blk[i]));
+            if i + 1 < N {
+                k.m.terminate(c_blk[i], Term::CondBr(cond, t[i + 1], u[i + 1]));
+            } else {
+                k.m.terminate(c_blk[i], Term::CondBr(cond, exit, exit));
+            }
+        }
+        k.m.terminate(exit, Term::Ret);
+
+        let (changed, rounds) = k.m.simplify_cfg_inner(None);
+        assert!(changed);
+        assert!(
+            rounds <= 3,
+            "splitter-connected N={N} nested dead diamonds should collapse in <= 3 rounds, took {rounds}"
         );
         assert!(matches!(k.m.blocks[k.b].term, Some(Term::Ret)));
         let reached = k.m.reached();

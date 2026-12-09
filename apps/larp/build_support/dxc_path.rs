@@ -87,3 +87,15 @@ pub(crate) fn write_stamp(stamp_path: &Path, identity: &str) -> std::io::Result<
     std::fs::write(&part, identity)?;
     std::fs::rename(&part, stamp_path)
 }
+
+/// Removes `stamp_path` before publishing new outputs when the compiler
+/// identity changed, so a partial compile failure cannot leave an older
+/// compiler's stamp behind next to partially rewritten `.dxil` outputs.
+#[allow(dead_code)]
+pub(crate) fn invalidate_stamp(stamp_path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(stamp_path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
