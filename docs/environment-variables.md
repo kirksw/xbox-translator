@@ -66,6 +66,11 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_MENU_MOUSE` | `0`, `off`, `false`, `no` to disable | on (mouse & keyboard) | Native UI menu mouse hover-to-select & click (ported from Darner, build 1.0.2.1): releases cursor on pause/shop/frontend menus, hovers widgets/lists directly, LMB = A, RMB = B, wheel = D-Pad Up/Down. |
 | `LARP_FIRST_PERSON` | `0`, `1` | `0` | The title's own first-person view (also the `F10` `first_person` row and `F7` in game). Game build 1.0.2.1 only. |
 
+### Audio
+| Variable | Values | Default | Description |
+|---|---|---|---|
+| `LARP_DSP_REVERB` | `0`, `1` | `1` | Set `0` to bypass the CPU convolution reverb. Convolution streams pass their dry input through with the DSP command's gain ramp; useful for comparing audio stutter, but changes the sound. |
+
 ### Mods, AMD Workarounds, Performance & Diagnostics
 | Variable | Values | Default | Description |
 |---|---|---|---|
