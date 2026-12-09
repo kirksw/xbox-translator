@@ -2436,4 +2436,3 @@ fn loops_kept(native: &crate::NativeProgram, p: &Program, q: &Program) -> bool {
 pub(crate) fn note(hash: u64, what: &str) {
     eprintln!("RT-HOST {hash:016x}: {what}");
 }
-
