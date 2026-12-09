@@ -66,6 +66,10 @@ enum Val {
 
 pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
+    /// For tests: each user-data `cbufferLoadLegacy` of the lowered IR, before clean-up, as
+    /// (constant row, the value added to it if any; see `bitcode::Module::cbuffer_rows`).
+    #[cfg(test)]
+    pub(super) user_rows: Vec<(i64, Option<V>)>,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -697,6 +701,10 @@ struct Lower<'a> {
     /// The queries of the sites with a candidate body, by site ordinal
     /// ([`rayquery::OpenQuery`]).
     ray_queries: HashMap<u32, rayquery::OpenQuery>,
+    /// The [`super::shader::USER_ZERO`] dword once loaded, and whether it is
+    /// being loaded ([`Self::user_at`]).
+    user_zero: Option<V>,
+    user_zero_loading: bool,
 }
 
 /// How 16-bit float results are rounded (`MODE` bits 3:2): default nearest even
@@ -2431,6 +2439,50 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// Whether the host GPU is NVIDIA's; see [`set_host_nvidia`].
+static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: whether user-data rows add the host's zero
+    /// ([`user_zero_wanted`]), whatever the host and the stage.
+    pub(super) static TEST_USER_ZERO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: whether the host is NVIDIA's for [`user_zero_wanted`], whatever
+    /// [`set_host_nvidia`] said (the stage still decides, as on a real host).
+    pub(super) static TEST_HOST_NVIDIA: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the host GPU is NVIDIA's: its graphics stages add the host's zero to their
+/// user-data rows (`super::shader::USER_ZERO` says why).
+pub fn set_host_nvidia(nvidia: bool) {
+    HOST_NVIDIA.store(nvidia, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU is NVIDIA's ([`set_host_nvidia`]).
+pub fn host_nvidia() -> bool {
+    HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
+/// stages of a graphics pipeline (`super::shader::USER_ZERO`); compute programs and other
+/// GPUs read their rows as before.
+fn user_zero_wanted(stage: HwStage) -> bool {
+    #[cfg(test)]
+    if let Some(wanted) = TEST_USER_ZERO.get() {
+        return wanted;
+    }
+    #[cfg(test)]
+    if let Some(nvidia) = TEST_HOST_NVIDIA.get() {
+        return user_zero_for(nvidia, stage);
+    }
+    user_zero_for(host_nvidia(), stage)
+}
+
+/// [`user_zero_wanted`] on a host that is NVIDIA's (`nvidia`) or not.
+fn user_zero_for(nvidia: bool, stage: HwStage) -> bool {
+    nvidia && stage != HwStage::Cs
+}
+
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
@@ -3315,6 +3367,8 @@ impl<'a> Lower<'a> {
             round16: &fixed.round16,
             mode16: Round16::Default,
             ray_queries: HashMap::new(),
+            user_zero: None,
+            user_zero_loading: false,
         }
     }
 
@@ -4031,11 +4085,15 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        #[cfg(test)]
+        let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
         };
         Ok(Lowered {
+            #[cfg(test)]
+            user_rows,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -4474,6 +4532,22 @@ impl<'a> Lower<'a> {
         };
         let entry = self.s.entry;
         let row = self.s.m.i32(index / 4);
+        // The row plus a dword the host sets to 0 (`USER_ZERO`, which says why).
+        let row = if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
+            row
+        } else {
+            let zero = match self.user_zero {
+                Some(z) => z,
+                None => {
+                    self.user_zero_loading = true;
+                    let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
+                    self.user_zero_loading = false;
+                    self.user_zero = Some(z);
+                    z
+                }
+            };
+            self.s.m.bin(entry, Bin::Add, row, zero)
+        };
         let r = self.s.op(
             entry,
             "cbufferLoadLegacy.i32",
@@ -12836,5 +12910,104 @@ mod rcp_tests {
         let a = 1.5 * 2.0f32.powi(125);
         let r = rounded(a) + 1;
         assert_eq!(rcp_rounded_bits(a.to_bits(), r), r, "1/{a:e}, one off");
+    }
+}
+
+#[cfg(test)]
+mod user_zero_tests {
+    use crate::native::{HwStage, NativeProgram, RootParam, RootType, StageIo};
+    use crate::{io, ir, resource, structure};
+
+    fn vop1(op: u32, vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | (u32::from(vdst) << 17) | (op << 9) | u32::from(src0)
+    }
+
+    /// A pixel program that reads its four root constants (user data 0 to 3, `s0..s3`) and
+    /// writes them to its target, lowered on a host that is NVIDIA's (`nvidia`) or not: the
+    /// stage and vendor go through [`super::user_zero_wanted`] as on a real host.
+    fn lower_user_data_ps(nvidia: bool) -> super::Lowered {
+        let mut words: Vec<u32> = (0..4u8).map(|i| vop1(0x001, 4 + i, i as u16)).collect();
+        words.extend_from_slice(&[0xF800_180F, 0x0706_0504, 0xBF81_0000]);
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let target = super::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        };
+        struct Reset(Option<bool>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::TEST_HOST_NVIDIA.set(self.0);
+            }
+        }
+        let _guard = Reset(super::TEST_HOST_NVIDIA.replace(Some(nvidia)));
+        super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: vec![target],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+    }
+
+    #[test]
+    fn an_nvidia_pixel_program_adds_the_host_zero_to_each_row() {
+        let zero = RootType::Other(crate::emit::USER_ZERO);
+        let nv = lower_user_data_ps(true);
+        let other = lower_user_data_ps(false);
+        assert_eq!(nv.user_data.iter().filter(|u| u.root == zero).count(), 1, "{:?}", nv.user_data);
+        assert!(other.user_data.iter().all(|u| u.root != zero), "{:?}", other.user_data);
+        // On NVIDIA: one constant load for USER_ZERO itself, and every other load adds that zero.
+        let const_loads: Vec<_> = nv.user_rows.iter().filter(|(_, add)| add.is_none()).collect();
+        let added_loads: Vec<_> = nv.user_rows.iter().filter(|(_, add)| add.is_some()).collect();
+        assert_eq!(const_loads.len(), 1, "expected 1 constant load for USER_ZERO: {:?}", nv.user_rows);
+        assert_eq!(added_loads.len(), 4, "expected 4 row+USER_ZERO loads: {:?}", nv.user_rows);
+        let first_zero = added_loads[0].1;
+        assert!(added_loads.iter().all(|(_, z)| *z == first_zero), "all rows must share one USER_ZERO load");
+        // On non-NVIDIA: every load uses a constant row.
+        assert!(other.user_rows.iter().all(|(_, add)| add.is_none()), "{:?}", other.user_rows);
+        // Compute stages never ask for USER_ZERO, even on NVIDIA.
+        assert!(!super::user_zero_for(true, HwStage::Cs));
+        assert!(super::user_zero_for(true, HwStage::Ps));
+        assert!(super::user_zero_for(true, HwStage::Vs));
+        assert!(super::user_zero_for(true, HwStage::Ms));
+        assert!(!super::user_zero_for(false, HwStage::Ps));
     }
 }
