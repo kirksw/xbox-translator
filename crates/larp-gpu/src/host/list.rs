@@ -134,6 +134,20 @@ impl HostList {
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }
 
+    /// Exclusive-ownership variant of [`HostList::reset`] that clears internal
+    /// state via [`HostList::clear_mut`] without acquiring per-field mutexes.
+    pub(crate) fn reset_mut(&mut self) {
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        self._alive.used();
+        if !crate::perf_flags::opt_list_reuse() || *self.dirty.get_mut() {
+            self.clear_mut();
+        }
+        self.open();
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+    }
+
     /// [`HostList::reset`] for a list given back ([`HostList::release`]) or
     /// with nothing recorded since: it is opened, and holds nothing of what
     /// it held before.
@@ -148,9 +162,18 @@ impl HostList {
     /// recording, its prelude's and its list behind's give their
     /// allocators back. It stays closed and holds nothing to run
     /// ([`HostList::released`]) until it is opened again.
+    #[allow(dead_code)]
     pub(crate) fn release(&self) {
         self.clear();
         *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
+    }
+
+    /// Exclusive-ownership lock-free variant of [`HostList::release`]: clears
+    /// all per-list state and drops allocator leases via `Mutex::get_mut`
+    /// without atomic lock/unlock traffic.
+    pub(crate) fn release_mut(&mut self) {
+        self.clear_mut();
+        *self.leases.get_mut().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
     }
 
     /// Whether the list was given back ([`HostList::release`]) and not
@@ -158,6 +181,19 @@ impl HostList {
     /// reset, so it is not to be run.
     pub(crate) fn released(&self) -> bool {
         self.leases.lock().unwrap_or_else(|e| e.into_inner())[LEASE_LIST].is_none()
+    }
+
+    /// Lock-free exclusive-ownership [`HostList::released`].
+    #[cfg(not(feature = "diagnostics"))]
+    pub(crate) fn released_mut(&mut self) -> bool {
+        self.leases.get_mut().unwrap_or_else(|e| e.into_inner())[LEASE_LIST].is_none()
+    }
+
+    /// Lock-free exclusive-ownership check of whether the list has been opened
+    /// since its last clear.
+    #[cfg(not(feature = "diagnostics"))]
+    pub(crate) fn is_dirty_mut(&mut self) -> bool {
+        *self.dirty.get_mut()
     }
 
     /// Opens `list` (this list, its prelude or its list behind: `side`, a
@@ -223,6 +259,40 @@ impl HostList {
             // scratch memory any more, and the next list to ask takes it.
             give_chunks(std::mem::take(&mut scratch.chunks));
         }
+    }
+
+    /// Exclusive-ownership lock-free equivalent of [`HostList::clear`],
+    /// avoiding 10 sequential mutex lock/unlocks per recycled/reset list.
+    pub(super) fn clear_mut(&mut self) {
+        self._alive.used();
+        *self.id.get_mut() = fresh_id();
+        *self.has_open_uses.get_mut() = false;
+        self.deferred.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        for held in &mut self.held_lately {
+            *held.get_mut() = 0;
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::texlevels::reset(std::ptr::from_ref(self) as usize);
+        crate::query::reset(self);
+        self.zones.reset_mut();
+        self.named.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        self.entries.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        self.away.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.has_away.get_mut() = false;
+        *self.dirty.get_mut() = false;
+        self.twins.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.pass_state.get_mut() = false;
+        self.pipelines.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        self.card_reads.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.repeat.get_mut() = 0;
+        *self.hudless.get_mut() = 0;
+        if let Some(c) = self.card_constants.get_mut().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            (c.1, c.2) = (0, false);
+        }
+        self.notes.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        let scratch = self.scratch.get_mut().unwrap_or_else(|e| e.into_inner());
+        (scratch.current, scratch.used) = (0, 0);
+        give_chunks(std::mem::take(&mut scratch.chunks));
     }
 
     /// A command of the title's about to be recorded uses title texture
@@ -1366,8 +1436,15 @@ impl HostList {
 
     /// The bytes of scratch chunks the list holds now (after a reset:
     /// none).
+    #[allow(dead_code)]
     pub(crate) fn scratch_kept(&self) -> u64 {
         let scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        scratch.chunks.iter().map(|c| c.1).sum()
+    }
+
+    /// Lock-free exclusive-ownership [`HostList::scratch_kept`].
+    pub(crate) fn scratch_kept_mut(&mut self) -> u64 {
+        let scratch = self.scratch.get_mut().unwrap_or_else(|e| e.into_inner());
         scratch.chunks.iter().map(|c| c.1).sum()
     }
 

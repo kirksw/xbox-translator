@@ -566,7 +566,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let mut to_idle = Vec::with_capacity(lists.len());
         let idle_len = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
         let mut projected = idle_len;
-        for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+        for (i, Detached { mut host, _uploads, _state }) in lists.into_iter().enumerate() {
             if let Some(mut state) = _state {
                 state.clear();
                 states.push(state);
@@ -582,8 +582,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 crate::copystat::add(crate::copystat::C::HostListsOver, 1);
                 continue;
             }
-            host.release();
-            let bytes = host.scratch_kept();
+            host.release_mut();
+            let bytes = host.scratch_kept_mut();
             to_idle.push((host, bytes));
             projected += 1;
         }
@@ -611,7 +611,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         }
         return;
     }
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+    for (i, Detached { mut host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
@@ -634,8 +634,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         }
         // As the title's reset does: what the list kept for its commands
         // goes; and its allocators' leases.
-        host.release();
-        let bytes = host.scratch_kept();
+        host.release_mut();
+        let bytes = host.scratch_kept_mut();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
             idle.0.push(Idle(host, bytes));
@@ -1211,12 +1211,35 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
     list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
     list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
-    if let Some(host) = list.host.as_ref() {
-        host.reset();
+    if let Some(host) = list.host.as_mut() {
+        host.reset_mut();
         crate::cardzones::own(host, crate::cardzones::START);
         list.state.reset(pipeline);
     }
     S_OK
+}
+
+/// Resets a backing `List` for an empty thin recording (`OP_RESET` followed
+/// immediately by `OP_CLOSE` with zero commands) without invoking D3D12
+/// `Reset()`/`Close()`, leaving `host.released() == true` so `Host::submit`
+/// skips executing it cleanly.
+#[cfg(not(feature = "diagnostics"))]
+#[cfg_attr(test, allow(dead_code))]
+pub(super) fn reset_empty(this: This) {
+    // SAFETY: `this` is a backing `List` owned exclusively by the thin worker.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    list.uploads.reset();
+    list.earlier.clear();
+    list.gate.clear();
+    list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
+    list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
+    list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
+    if let Some(host) = list.host.as_mut() {
+        if !host.released_mut() || host.is_dirty_mut() {
+            host.release_mut();
+        }
+        list.state.clear();
+    }
 }
 
 /// A resource barrier as titles pass it: type, flags, then a resource and

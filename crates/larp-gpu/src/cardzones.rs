@@ -111,7 +111,7 @@ pub(crate) fn times() -> bool {
 
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
-fn on() -> bool {
+pub(crate) fn on() -> bool {
     larp_tracy::ON || times()
 }
 
@@ -214,6 +214,17 @@ impl OnList {
         }
         self.key.store(0, Ordering::Relaxed);
         let mut m = self.marks();
+        m.marks.clear();
+        (m.on, m.closed, m.probed) = (false, 0, false);
+    }
+
+    /// Exclusive-ownership lock-free [`Self::reset`] (used by `HostList::clear_mut`).
+    pub(crate) fn reset_mut(&mut self) {
+        if !on() {
+            return;
+        }
+        *self.key.get_mut() = 0;
+        let m = self.marks.get_mut().unwrap_or_else(|e| e.into_inner());
         m.marks.clear();
         (m.on, m.closed, m.probed) = (false, 0, false);
     }

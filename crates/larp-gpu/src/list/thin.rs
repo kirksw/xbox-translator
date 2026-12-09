@@ -1407,9 +1407,33 @@ extern "system" fn thin_sync_wait(this: This, flags: u32, control: u32, address:
     );
 }
 
+/// Returns true when `stream` is a complete empty recording consisting solely
+/// of `OP_RESET` followed immediately by `OP_CLOSE` with zero intervening ops.
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+fn is_empty_reset_close(stream: &[u64]) -> bool {
+    if stream.len() != 3 {
+        return false;
+    }
+    let h0 = stream[0];
+    let op0 = h0 & 0xffff;
+    let len0 = (h0 >> 16) as usize;
+    if op0 != OP_RESET || len0 != 1 {
+        return false;
+    }
+    let h1 = stream[2];
+    let op1 = h1 & 0xffff;
+    let len1 = (h1 >> 16) as usize;
+    op1 == OP_CLOSE && len1 == 0
+}
+
 /// Replays one chunk of thin packets onto the backing `List`.
 #[cfg(not(test))]
 fn translate(list: This, stream: &[u64], abandoned: impl Fn() -> bool) -> bool {
+    #[cfg(not(feature = "diagnostics"))]
+    if is_empty_reset_close(stream) && !crate::cardzones::on() {
+        super::reset_empty(list);
+        return true;
+    }
     let stall_on = thin_stall_threshold_us() > 0;
     let mut i = 0usize;
     let mut calls = 0u64;
@@ -1981,5 +2005,27 @@ mod tests {
         }
         assert_eq!(TLS_WORDS.with_borrow(|v| v.len()), 0);
         assert_eq!(held(&WORDS).len(), 16 - 1 - TLS_WORDS_CAP);
+    }
+
+    #[test]
+    fn empty_reset_close_detector() {
+        // Pure OP_RESET(pipeline) + OP_CLOSE matches.
+        let mut f = Front::default();
+        f.begin(0, std::ptr::null());
+        f.put(OP_CLOSE, &[]);
+        assert!(is_empty_reset_close(&f.words));
+        f.leave();
+
+        // Any intervening op must NOT match.
+        f.begin(0, std::ptr::null());
+        f.put(OP_TOPOLOGY, &[4]);
+        f.put(OP_CLOSE, &[]);
+        assert!(!is_empty_reset_close(&f.words));
+        f.leave();
+
+        // Unclosed OP_RESET alone must NOT match.
+        f.begin(0, std::ptr::null());
+        assert!(!is_empty_reset_close(&f.words));
+        f.leave();
     }
 }
