@@ -71,10 +71,45 @@ pub(crate) fn writes(state: u32) -> bool {
 /// sent in that frame: counted once the submission has run ([`ran`]).
 pub(crate) struct Back(Arc<buffers::Kept>, u64);
 
-/// Whether an `Arc` in `items[index]` is the first occurrence of that allocation.
-fn first_pointer<T>(items: &[T], index: usize, pointer: impl Fn(&T) -> usize) -> bool {
-    let current = pointer(&items[index]);
-    !items[..index].iter().any(|item| pointer(item) == current)
+/// Tracks distinct pointer values in first-occurrence order in O(N * distinct)
+/// time, storing up to 8 pointers inline on the stack before spilling to a Vec.
+struct DistinctPointers {
+    inline: [usize; 8],
+    len: usize,
+    spill: Vec<usize>,
+}
+
+impl DistinctPointers {
+    fn new() -> Self {
+        Self {
+            inline: [0; 8],
+            len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    /// Returns `true` if `ptr` has not been seen yet.
+    fn insert(&mut self, ptr: usize) -> bool {
+        if self.spill.is_empty() {
+            if self.inline[..self.len].contains(&ptr) {
+                return false;
+            }
+            if self.len < self.inline.len() {
+                self.inline[self.len] = ptr;
+                self.len += 1;
+                return true;
+            }
+            self.spill.reserve(self.inline.len() * 2);
+            self.spill.extend_from_slice(&self.inline);
+            self.spill.push(ptr);
+            return true;
+        }
+        if self.spill.contains(&ptr) {
+            return false;
+        }
+        self.spill.push(ptr);
+        true
+    }
 }
 
 // ----- Counts -----
@@ -246,8 +281,9 @@ pub(crate) fn behind(
     let mut to = Vec::new();
     let mut from = Vec::new();
     let mut any_common = false;
-    for (i, (_, copy)) in kept.iter().enumerate() {
-        if !first_pointer(&kept, i, |(_, copy)| Arc::as_ptr(copy) as usize) {
+    let mut seen = DistinctPointers::new();
+    for (_, copy) in &kept {
+        if !seen.insert(Arc::as_ptr(copy) as usize) {
             continue;
         }
         let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
@@ -398,17 +434,46 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod source_dedup_tests {
-    use super::first_pointer;
+    use super::DistinctPointers;
     use std::sync::Arc;
 
     #[test]
-    fn first_pointer_skips_only_prior_occurrences_of_the_same_allocation() {
-        let shared = Arc::new(1u8);
-        let items = vec![(0, shared.clone()), (1, Arc::new(2)), (2, shared.clone())];
-        let pointer = |item: &(u8, Arc<u8>)| Arc::as_ptr(&item.1) as usize;
+    fn distinct_pointers_preserves_first_occurrence_order_for_grouped_duplicates() {
+        let a = Arc::new(1u8);
+        let b = Arc::new(2u8);
+        let c = Arc::new(3u8);
+        let mut items = Vec::new();
+        for _ in 0..32 {
+            items.push(a.clone());
+        }
+        for _ in 0..32 {
+            items.push(b.clone());
+        }
+        items.push(a.clone());
+        items.push(c.clone());
+        items.push(b.clone());
 
-        assert!(first_pointer(&items, 0, pointer));
-        assert!(first_pointer(&items, 1, pointer));
-        assert!(!first_pointer(&items, 2, pointer));
+        let mut seen = DistinctPointers::new();
+        let unique: Vec<u8> = items
+            .iter()
+            .filter(|item| seen.insert(Arc::as_ptr(item) as usize))
+            .map(|item| **item)
+            .collect();
+        assert_eq!(unique, [1, 2, 3]);
+    }
+
+    #[test]
+    fn distinct_pointers_handles_all_unique_inputs_past_inline_capacity() {
+        let items: Vec<Arc<usize>> = (0..20).map(Arc::new).collect();
+        let mut seen = DistinctPointers::new();
+        let unique: Vec<usize> = items
+            .iter()
+            .filter(|item| seen.insert(Arc::as_ptr(item) as usize))
+            .map(|item| **item)
+            .collect();
+        assert_eq!(unique, (0..20).collect::<Vec<_>>());
+        // Re-inserting any seen pointer after spill returns false.
+        assert!(!seen.insert(Arc::as_ptr(&items[0]) as usize));
+        assert!(!seen.insert(Arc::as_ptr(&items[19]) as usize));
     }
 }

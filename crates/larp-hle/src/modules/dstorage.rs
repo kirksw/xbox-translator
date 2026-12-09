@@ -162,12 +162,18 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     }
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let seeks = seek_penalty(&file);
-    tracing::debug!(path = name, iid = iid_text(iid), seek_penalty = ?seeks, "dstorage: file opened");
+    let (io, seeks) = match Io::chosen() {
+        Some(io) => (io, None),
+        None => {
+            let seeks = seek_penalty(&file);
+            (Io::default_for(seeks), seeks)
+        }
+    };
+    tracing::debug!(path = name, iid = iid_text(iid), ?io, seek_penalty = ?seeks, "dstorage: file opened");
     let id = store::FileId::of(&name, &file);
     let file = Instance::create(
         Object::new("dstorage file", &FILE_VTABLE),
-        File::new(file, seeks, id),
+        File::with_io(file, id, io),
     );
     put(out, file)
 }
@@ -359,11 +365,6 @@ impl Io {
 }
 
 impl File {
-    fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> File {
-        let io = Io::chosen().unwrap_or_else(|| Io::default_for(seeks));
-        File::with_io(file, id, io)
-    }
-
     fn with_io(file: std::fs::File, id: Option<store::FileId>, io: Io) -> File {
         let others = match io {
             Io::One => 0,
@@ -515,6 +516,14 @@ fn seek_penalty(file: &std::fs::File) -> Option<bool> {
         .0;
     path.truncate(end);
     path.push(0);
+
+    static CACHE: OnceLock<Mutex<HashMap<Vec<u16>, Option<bool>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&path) {
+        return cached;
+    }
+
+    // Probe volume outside the cache lock so Win32 I/O never runs under a mutex.
     // SAFETY: a NUL-terminated path; no access is asked, only queries.
     let handle = unsafe {
         CreateFileW(
@@ -527,32 +536,35 @@ fn seek_penalty(file: &std::fs::File) -> Option<bool> {
             std::ptr::null_mut(),
         )
     };
-    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-        return None;
-    }
-    // SAFETY: a handle we just opened and nobody else owns; closed on drop.
-    let volume = unsafe { std::fs::File::from_raw_handle(handle) };
-    let query = STORAGE_PROPERTY_QUERY {
-        PropertyId: StorageDeviceSeekPenaltyProperty,
-        QueryType: PropertyStandardQuery,
-        AdditionalParameters: [0],
+    let result = if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        None
+    } else {
+        // SAFETY: a handle we just opened and nobody else owns; closed on drop.
+        let volume = unsafe { std::fs::File::from_raw_handle(handle) };
+        let query = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceSeekPenaltyProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+        let mut size = 0u32;
+        // SAFETY: both buffers are the sizes passed; the call is synchronous.
+        let ok = unsafe {
+            DeviceIoControl(
+                volume.as_raw_handle(),
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                (&raw const query).cast(),
+                size_of_val(&query) as u32,
+                (&raw mut answer).cast(),
+                size_of_val(&answer) as u32,
+                &mut size,
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0 && size as usize >= size_of_val(&answer)).then_some(answer.IncursSeekPenalty)
     };
-    let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
-    let mut size = 0u32;
-    // SAFETY: both buffers are the sizes passed; the call is synchronous.
-    let ok = unsafe {
-        DeviceIoControl(
-            volume.as_raw_handle(),
-            IOCTL_STORAGE_QUERY_PROPERTY,
-            (&raw const query).cast(),
-            size_of_val(&query) as u32,
-            (&raw mut answer).cast(),
-            size_of_val(&answer) as u32,
-            &mut size,
-            std::ptr::null_mut(),
-        )
-    };
-    (ok != 0 && size as usize >= size_of_val(&answer)).then_some(answer.IncursSeekPenalty)
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(path, result);
+    result
 }
 
 /// A read through a handle opened for overlapped reads, waited for.
