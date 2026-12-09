@@ -383,6 +383,8 @@ pub(crate) struct State {
     depth_view: Option<crate::descriptor::RtvRecord>,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
+    /// Reused output for the HUD's projected scissors; avoids one Vec allocation per draw.
+    hud_scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
@@ -2949,6 +2951,7 @@ impl State {
             depth_view,
             viewports,
             scissors,
+            hud_scissors,
             blend,
             stencil,
             depth_bounds,
@@ -3027,6 +3030,7 @@ impl State {
         *depth_view = None;
         viewports.reuse();
         scissors.reuse();
+        hud_scissors.reuse();
         *blend = None;
         *stencil = None;
         *depth_bounds = None;
@@ -7943,14 +7947,9 @@ impl State {
     }
 
     /// Draw the legacy frontend projection on its authored canvas (Darner / DexNom).
-    fn set_hud_scissors(&self, list: &HostList, viewport: D3D12_VIEWPORT) {
-        let rects: Vec<RECT> = self.scissors.iter().map(|r| RECT {
-            left: (viewport.TopLeftX + r.left as f32 * viewport.Width / 3840.0).floor() as i32,
-            right: (viewport.TopLeftX + r.right as f32 * viewport.Width / 3840.0).ceil() as i32,
-            top: (viewport.TopLeftY + r.top as f32 * viewport.Height / 2160.0).floor() as i32,
-            bottom: (viewport.TopLeftY + r.bottom as f32 * viewport.Height / 2160.0).ceil() as i32,
-        }).collect();
-        scissors(list, &rects);
+    fn set_hud_scissors(&mut self, list: &HostList, viewport: D3D12_VIEWPORT) {
+        map_hud_scissors_into(&mut self.hud_scissors, &self.scissors, viewport);
+        scissors(list, &self.hud_scissors);
     }
 
     fn hud_viewport(&mut self) -> Option<D3D12_VIEWPORT> {
@@ -9395,5 +9394,53 @@ mod picks_tests {
             assert!(picks.take(s).is_some());
         }
         assert!(picks.by_watch_small.is_empty() && picks.by_watch_large.is_empty());
+    }
+}
+
+fn map_hud_scissors_into(
+    output: &mut Vec<RECT>,
+    source: &[RECT],
+    viewport: D3D12_VIEWPORT,
+) {
+    output.clear();
+    output.extend(source.iter().map(|r| RECT {
+        left: (viewport.TopLeftX + r.left as f32 * viewport.Width / 3840.0).floor() as i32,
+        right: (viewport.TopLeftX + r.right as f32 * viewport.Width / 3840.0).ceil() as i32,
+        top: (viewport.TopLeftY + r.top as f32 * viewport.Height / 2160.0).floor() as i32,
+        bottom: (viewport.TopLeftY + r.bottom as f32 * viewport.Height / 2160.0).ceil() as i32,
+    }));
+}
+
+#[cfg(test)]
+mod hud_scissors_reuse_tests {
+    use super::{map_hud_scissors_into, RECT};
+    use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+
+    #[test]
+    fn reuses_capacity_and_clears_previous_scissors() {
+        let source = [RECT { left: 10, top: 20, right: 30, bottom: 40 }];
+        let viewport = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 1920.0,
+            Height: 1080.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let mut output = Vec::new();
+
+        map_hud_scissors_into(&mut output, &source, viewport);
+        let capacity = output.capacity();
+        assert_eq!(output.len(), 1);
+        assert_eq!(
+            (output[0].left, output[0].top, output[0].right, output[0].bottom),
+            (5, 10, 15, 20)
+        );
+
+        map_hud_scissors_into(&mut output, &source, viewport);
+        assert_eq!(output.capacity(), capacity);
+        map_hud_scissors_into(&mut output, &[], viewport);
+        assert!(output.is_empty());
+        assert_eq!(output.capacity(), capacity);
     }
 }
