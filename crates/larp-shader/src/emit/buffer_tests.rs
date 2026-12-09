@@ -190,6 +190,10 @@ mod gpu {
     /// `ResourceHeap` parameter; the body sets `s7`), for descriptors the
     /// body picks from it.
     fn build_cs(body: &[u32], heap: bool) -> HostShader {
+        build_cs_with(body, heap, [1, 1, 1], false)
+    }
+
+    fn build_cs_with(body: &[u32], heap: bool, threads: [u32; 3], wave64: bool) -> HostShader {
         let mut words = vec![s_mov_b32(5, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(8, 4));
         for i in 0..4u8 {
@@ -200,7 +204,7 @@ mod gpu {
         words.push(S_ENDPGM);
         let mut native = NativeProgram {
             stage: HwStage::Cs,
-            wave64: false,
+            wave64,
             vgprs: 8,
             layout: vec![
                 RootParam {
@@ -232,7 +236,7 @@ mod gpu {
             }],
             io: StageIo::Cs(ComputeIo {
                 rsrc2: 5 << 1, // 5 user SGPRs: s0..s4
-                threads: [1, 1, 1],
+                threads,
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
@@ -247,7 +251,7 @@ mod gpu {
             });
             native.io = StageIo::Cs(ComputeIo {
                 rsrc2: 8 << 1, // 8 user SGPRs: s0..s7
-                threads: [1, 1, 1],
+                threads,
             });
         }
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
@@ -916,5 +920,56 @@ mod gpu {
             let want = (a & 0x00FF_FFFF).wrapping_mul(b & 0x00FF_FFFF).wrapping_add(d);
             assert_eq!(got, want, "{backend} v_mad_u32_u24({a:#010x}, {b:#010x}, {d:#010x})");
         });
+    }
+
+    #[test]
+    fn scoped_reachability_witness() {
+        let plain: Vec<u32> = Vec::new();
+        // `v_mbcnt_lo_u32_b32 v1, -1, 0`: crosses 32-lane halves so wave64>32 on a
+        // wave32 host enters split-wave lowering and calls `own_bits::find`.
+        let cross_half = [0xD765_0001u32, 193 | (128 << 9)];
+        let mut saw_own_positive = false;
+        for wave64 in [false, true] {
+            let bodies: [(&str, &[u32]); 2] = [
+                ("plain", &plain),
+                ("cross_half", &cross_half),
+            ];
+            for threads in [32u32, 64, 128] {
+                for host_wave32 in [false, true] {
+                    for (label, body) in bodies {
+                        super::super::own_bits::FIND_HITS.set(0);
+                        super::super::alike::FIND_HITS.set(0);
+                        lower::rayquery::SYNTHETIC_HITS.set(0);
+                        lower::with_host_max_wave(if host_wave32 { 32 } else { 64 }, || {
+                            let _ = build_cs_with(body, false, [threads, 1, 1], wave64);
+                        });
+
+                        let program = NativeProgram {
+                            stage: HwStage::Cs,
+                            wave64,
+                            vgprs: 8,
+                            layout: Vec::new(),
+                            used: Vec::new(),
+                            io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [threads, 1, 1] }),
+                            code: Vec::new(),
+                        };
+                        let gate13 = super::super::by_hash::tag13_gate(&program, host_wave32);
+                        let own_hits = super::super::own_bits::FIND_HITS.get();
+                        let alike_hits = super::super::alike::FIND_HITS.get();
+                        let syn_hits = lower::rayquery::SYNTHETIC_HITS.get();
+                        assert!(
+                            own_hits == 0 || gate13,
+                            "own_bits ran without tag 13 gate ({label}, wave64={wave64}, threads={threads}, host32={host_wave32})"
+                        );
+                        if own_hits > 0 {
+                            saw_own_positive = true;
+                        }
+                        assert_eq!(alike_hits, 0, "alike ran for unlisted shader");
+                        assert_eq!(syn_hits, 0, "synthetic ran for unlisted shader");
+                    }
+                }
+            }
+        }
+        assert!(saw_own_positive, "expected at least one wave64>32 on wave32-host case to run own_bits::find");
     }
 }

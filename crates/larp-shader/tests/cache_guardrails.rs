@@ -25,7 +25,12 @@ fn sources_covers_every_non_table_shader_rs_file() {
     collect_rs_files(&src_root, &mut files);
     files.sort();
 
-    let included: Vec<&'static str> = larp_shader::sources().to_vec();
+    let included: Vec<&'static str> = larp_shader::sources()
+        .iter()
+        .chain(larp_shader::scoped_sources())
+        .chain(larp_shader::aux_sources())
+        .copied()
+        .collect();
     let mut missing = Vec::new();
 
     for file in files {
