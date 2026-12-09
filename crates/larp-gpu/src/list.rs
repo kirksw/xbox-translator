@@ -302,9 +302,81 @@ pub(crate) fn with_recording<R>(
 
 /// Standard chunk size for [`UploadArena`] and max recycled chunks kept in
 /// the global pool (32 * 64 KiB = 2 MiB ceiling).
-const UPLOAD_CHUNK: usize = 64 * 1024;
+pub(super) const UPLOAD_CHUNK: usize = 64 * 1024;
 const UPLOAD_POOL_CAP: usize = 32;
 static UPLOAD_POOL: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+
+/// Immutable-address CPU upload slab shared between a thin front end (bump
+/// allocation on the title thread) and the backing [`UploadArena`] / [`Detached`]
+/// (lifetime pinning until GPU completion).
+///
+/// Decomposed into raw `(ptr, len, cap)` so no `&[u8]` / `&mut [u8]` ever
+/// aliases title writes while live; recycled back to [`UPLOAD_POOL`] on `Drop`
+/// when standard-sized (`UPLOAD_CHUNK`).
+pub(super) struct UploadSlab {
+    ptr: std::ptr::NonNull<u8>,
+    len: usize,
+    cap: usize,
+    fresh: bool,
+}
+
+// SAFETY: `UploadSlab` owns a heap allocation whose base pointer and length
+// never change while live. The title thread exclusively bump-allocates disjoint
+// ranges out of it while recording; backing lists and `Detached` only retain
+// `Arc<UploadSlab>` for lifetime pinning until GPU completion.
+unsafe impl Send for UploadSlab {}
+unsafe impl Sync for UploadSlab {}
+
+impl UploadSlab {
+    pub(super) fn new(need: usize) -> Self {
+        let mut fresh = false;
+        let mut buf = if need <= UPLOAD_CHUNK {
+            if let Some(b) = UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+                b
+            } else {
+                fresh = true;
+                vec![0u8; UPLOAD_CHUNK]
+            }
+        } else {
+            fresh = true;
+            vec![0u8; need.max(1)]
+        };
+        let ptr = std::ptr::NonNull::new(buf.as_mut_ptr()).expect("Vec::as_mut_ptr is non-null");
+        let len = buf.len();
+        let cap = buf.capacity();
+        std::mem::forget(buf);
+        Self { ptr, len, cap, fresh }
+    }
+
+    #[inline]
+    pub(super) fn as_mut_ptr(&self) -> *mut u8 {
+        self.ptr.as_ptr()
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(super) fn is_fresh(&self) -> bool {
+        self.fresh
+    }
+}
+
+impl Drop for UploadSlab {
+    fn drop(&mut self) {
+        // SAFETY: `(ptr, len, cap)` came from a live `Vec<u8>` via `mem::forget`,
+        // and `Drop` runs only when the final `Arc<UploadSlab>` is released.
+        let buf = unsafe { Vec::from_raw_parts(self.ptr.as_ptr(), self.len, self.cap) };
+        if buf.len() == UPLOAD_CHUNK {
+            let mut pool = UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < UPLOAD_POOL_CAP {
+                pool.push(buf);
+            }
+        }
+    }
+}
 
 /// Bump-allocated CPU upload arena for [`allocate_upload`].
 ///
@@ -316,6 +388,7 @@ static UPLOAD_POOL: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::
 #[derive(Default)]
 struct UploadArena {
     chunks: Vec<Vec<u8>>,
+    slabs: Vec<std::sync::Arc<UploadSlab>>,
     cur: usize,
     off: usize,
 }
@@ -375,6 +448,7 @@ impl UploadArena {
     fn reset(&mut self) {
         self.cur = 0;
         self.off = 0;
+        self.slabs.clear();
         // Drop any oversized one-off chunks on reset so memory does not stay inflated.
         self.chunks.retain(|c| c.len() == UPLOAD_CHUNK);
     }
@@ -991,18 +1065,32 @@ pub(crate) extern "system" fn create_list_x(
     new_list(desc.kind, allocator, pipeline, iid, out)
 }
 
-/// Transfers an upload chunk allocated on a thin front list into the backing
+/// Transfers an [`UploadSlab`] allocated on a thin front list into the backing
 /// list's [`UploadArena`] so its memory stays alive until detached/reset, and
 /// registers the exact aligned `(at, size)` range with draw state just like
 /// [`allocate_upload`].
 #[cfg_attr(test, allow(dead_code))]
-fn push_upload_chunk(this: This, chunk: Vec<u8>, at: u64, size: u64) {
+fn push_upload_slab(this: This, slab: std::sync::Arc<UploadSlab>, at: u64, size: u64) {
     if this.is_null() {
         return;
     }
     // SAFETY: `this` is a backing `List` owned exclusively by the thin worker.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-    list.uploads.chunks.push(chunk);
+    list.uploads.slabs.push(slab);
+    if list.host.is_some() {
+        list.state.upload_block(at, size);
+    }
+}
+
+/// Registers an additional bump-allocated `(at, size)` range from an already
+/// attached [`UploadSlab`] on the backing list's draw state.
+#[cfg_attr(test, allow(dead_code))]
+fn note_upload_range(this: This, at: u64, size: u64) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: `this` is a backing `List` owned exclusively by the thin worker.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     if list.host.is_some() {
         list.state.upload_block(at, size);
     }

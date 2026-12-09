@@ -115,6 +115,7 @@ fn op_name(op: u64) -> &'static str {
         OP_RESET => "RESET",
         OP_CLOSE => "CLOSE",
         OP_UPLOAD => "UPLOAD",
+        OP_UPLOAD_RANGE => "UPLOAD_RANGE",
         OP_DRAW => "DRAW",
         OP_DRAW_INDEXED => "DRAW_INDEXED",
         OP_DISPATCH => "DISPATCH",
@@ -140,9 +141,11 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
 /// Words after which a stream is handed off to the thin-translator workers.
-/// 512 words (4 KiB) fits in L1 cache and lets workers start translating
-/// small/medium lists well before the title calls `Close()`.
-const CHUNK: usize = 512;
+/// 1024 words (8 KiB) fits in L1 cache and halves `WORDS`/`inner`/`READY`
+/// mutex acquisitions on heavy recording phases while keeping worker latency low.
+const CHUNK: usize = 1024;
+/// Per-thread word buffer cache capacity (refilled in batches from `WORDS` on miss).
+const TLS_WORDS_CAP: usize = 4;
 /// Words needed to store one snapshotted [`RtvRecord`].
 const RECORD_WORDS: usize = size_of::<RtvRecord>().div_ceil(8);
 
@@ -177,6 +180,10 @@ fn coalesce() -> bool {
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
     words: Vec<u64>,
+    /// Active 64 KiB bump-allocation slab for `thin_allocate_upload` on the
+    /// current recording (released on `close()` and `leave()`).
+    upload_slab: Option<Arc<super::UploadSlab>>,
+    upload_off: usize,
     closed: bool,
     submitted: bool,
     /// Offset in `words` where the most recent [`Self::put`] packet begins
@@ -203,6 +210,8 @@ impl Front {
             recording.caught_up();
             recording.close_abandoned();
         }
+        self.upload_slab = None;
+        self.upload_off = 0;
         free_untranslated_uploads(&self.words);
         self.words.clear();
         self.last = None;
@@ -267,7 +276,7 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
-        let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
+        let fresh = take_words();
         let words = std::mem::replace(&mut self.words, fresh);
         self.last = None;
         let schedule = {
@@ -286,9 +295,65 @@ impl Front {
         if self.closed {
             return;
         }
+        self.upload_slab = None;
+        self.upload_off = 0;
         self.put(OP_CLOSE, &[]);
         self.closed = true;
         self.hand_over();
+    }
+
+    /// Bump-allocates `size` bytes aligned to `align` from a recycled 64 KiB
+    /// [`super::UploadSlab`] (or a dedicated slab for oversized requests),
+    /// returning a stable pointer valid until the recording finishes on the GPU
+    /// or is abandoned.
+    fn allocate_upload(&mut self, size: usize, align: usize) -> *mut u8 {
+        if self.closed || self.recording.is_none() || !align.is_power_of_two() {
+            return std::ptr::null_mut();
+        }
+        let Some(need) = size.checked_add(align) else {
+            return std::ptr::null_mut();
+        };
+        if let Some(slab) = &self.upload_slab {
+            // SAFETY: `self.upload_off <= slab.len()`.
+            let base = unsafe { slab.as_mut_ptr().add(self.upload_off) };
+            let pad = base.align_offset(align);
+            if let Some(end) = self.upload_off.checked_add(pad).and_then(|o| o.checked_add(size))
+                && end <= slab.len()
+            {
+                // SAFETY: `self.upload_off + pad + size <= slab.len()`.
+                let place = unsafe { base.add(pad) };
+                if !slab.is_fresh() && size != 0 {
+                    // SAFETY: `place..place+size` is exclusively owned by this bump slot.
+                    unsafe { std::ptr::write_bytes(place, 0, size) };
+                }
+                self.upload_off = end;
+                self.put(OP_UPLOAD_RANGE, &[place as u64, size as u64]);
+                return place;
+            }
+        }
+        let slab = Arc::new(super::UploadSlab::new(need));
+        let base = slab.as_mut_ptr();
+        let pad = base.align_offset(align);
+        let Some(end) = pad.checked_add(size) else {
+            return std::ptr::null_mut();
+        };
+        debug_assert!(end <= slab.len());
+        // SAFETY: `pad + size <= slab.len()`.
+        let place = unsafe { base.add(pad) };
+        if !slab.is_fresh() && size != 0 {
+            // SAFETY: `place..place+size` lies exclusively inside `slab`.
+            unsafe { std::ptr::write_bytes(place, 0, size) };
+        }
+        if need <= super::UPLOAD_CHUNK {
+            let raw = Arc::into_raw(Arc::clone(&slab)) as u64;
+            self.upload_slab = Some(slab);
+            self.upload_off = end;
+            self.put(OP_UPLOAD, &[raw, place as u64, size as u64]);
+        } else {
+            let raw = Arc::into_raw(slab) as u64;
+            self.put(OP_UPLOAD, &[raw, place as u64, size as u64]);
+        }
+        place
     }
 
     /// Flushes all pending words and waits until the worker pool has caught up,
@@ -305,6 +370,30 @@ impl Front {
 
 /// Pooled word buffers reused across chunks.
 static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
+thread_local! {
+    /// Per-thread word buffer cache (bounded to `TLS_WORDS_CAP`), refilled in
+    /// small batches from [`WORDS`] on miss so title recording threads avoid
+    /// locking [`WORDS`] on every chunk handoff.
+    static TLS_WORDS: std::cell::RefCell<Vec<Vec<u64>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_words() -> Vec<u64> {
+    if let Some(buf) = TLS_WORDS.with_borrow_mut(|v| v.pop()) {
+        return buf;
+    }
+    let mut words = held(&WORDS);
+    let Some(first) = words.pop() else {
+        drop(words);
+        return Vec::with_capacity(CHUNK + 256);
+    };
+    TLS_WORDS.with_borrow_mut(|tls| {
+        while tls.len() < TLS_WORDS_CAP {
+            let Some(buf) = words.pop() else { break };
+            tls.push(buf);
+        }
+    });
+    first
+}
 /// Queue of recordings that have untranslated chunks ready.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
@@ -509,9 +598,9 @@ fn free_untranslated_uploads(stream: &[u64]) {
         let op = hdr & 0xffff;
         let len = (hdr >> 16) as usize;
         if op == OP_UPLOAD && len >= 1 && i + 1 < stream.len() {
-            // SAFETY: raw pointer from `Box::into_raw` in `thin_allocate_upload`,
+            // SAFETY: raw pointer from `Arc::into_raw` in `Front::allocate_upload`,
             // never consumed by `translate`.
-            unsafe { drop(Box::from_raw(stream[i + 1] as *mut Vec<u8>)) };
+            unsafe { drop(Arc::from_raw(stream[i + 1] as *const super::UploadSlab)) };
         } else if op == OP_EXTERNAL && len >= 1 && i + 1 < stream.len() {
             // SAFETY: raw pointer from `Box::into_raw` in `put_external`,
             // never consumed by `translate`.
@@ -761,6 +850,7 @@ const OP_RESOLVE_QUERIES: u64 = 50;
 const OP_SYNC_CACHE: u64 = 51;
 const OP_SYNC_WAIT: u64 = 52;
 const OP_EXTERNAL: u64 = 53;
+const OP_UPLOAD_RANGE: u64 = 54;
 
 /// Pure state-set opcodes where consecutive identical calls are idempotent.
 /// Table binds with a fresh transient-fill layout (`args[2] != 0`) and root
@@ -819,28 +909,12 @@ extern "system" fn thin_reset_x(this: This, allocator: This, pipeline: This, _fl
 }
 
 extern "system" fn thin_allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
+    if this.is_null() {
+        return std::ptr::null_mut();
+    }
     let size = size as usize;
     let align = (alignment as usize).max(16);
-    if this.is_null() || !align.is_power_of_two() {
-        return std::ptr::null_mut();
-    }
-    let front = front(this);
-    if front.closed || front.recording.is_none() {
-        return std::ptr::null_mut();
-    }
-    let Some(len) = size.checked_add(align) else {
-        return std::ptr::null_mut();
-    };
-    let mut chunk = vec![0u8; len.max(1)];
-    let base = chunk.as_mut_ptr();
-    let pad = base.align_offset(align);
-    // SAFETY: `pad < align`, so `pad + size <= len`.
-    let place = unsafe { base.add(pad) };
-    front.put(
-        OP_UPLOAD,
-        &[Box::into_raw(Box::new(chunk)) as u64, place as u64, size as u64],
-    );
-    place
+    front(this).allocate_upload(size, align)
 }
 
 extern "system" fn thin_draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
@@ -1378,10 +1452,16 @@ fn translate(list: This, stream: &[u64], abandoned: impl Fn() -> bool) -> bool {
             None
         };
         if op == OP_UPLOAD {
-            // SAFETY: boxed `Vec<u8>` allocated by `thin_allocate_upload`, named once.
-            let chunk = *unsafe { Box::from_raw(w[0] as *mut Vec<u8>) };
+            // SAFETY: raw `Arc<UploadSlab>` from `Arc::into_raw` in `Front::allocate_upload`, named once.
+            let slab = unsafe { Arc::from_raw(w[0] as *const super::UploadSlab) };
             if !skip {
-                super::push_upload_chunk(list, chunk, w[1], w[2]);
+                super::push_upload_slab(list, slab, w[1], w[2]);
+            }
+            continue;
+        }
+        if op == OP_UPLOAD_RANGE {
+            if !skip {
+                super::note_upload_range(list, w[0], w[1]);
             }
             continue;
         }
@@ -1723,7 +1803,9 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
 mod tests {
     use super::*;
 
-    static LOG: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    thread_local! {
+        static LOG: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
 
     pub(super) fn translate(_list: This, stream: &[u64], abandoned: impl Fn() -> bool) -> bool {
         let mut i = 0;
@@ -1732,11 +1814,16 @@ mod tests {
             let hdr = stream[i];
             let op = hdr & 0xffff;
             let len = (hdr >> 16) as usize;
+            let w = &stream[i + 1..i + 1 + len];
             i += 1 + len;
+            if op == OP_UPLOAD && !w.is_empty() {
+                // SAFETY: raw `Arc<UploadSlab>` from `Front::allocate_upload`, named once.
+                unsafe { drop(Arc::from_raw(w[0] as *const super::UploadSlab)) };
+            }
             if abandoned() && op != OP_CLOSE && op != OP_RESET {
                 continue;
             }
-            held(&LOG).push(op);
+            LOG.with_borrow_mut(|log| log.push(op));
             if op == OP_CLOSE {
                 closed = true;
             }
@@ -1746,7 +1833,7 @@ mod tests {
 
     #[test]
     fn thin_front_coalesces_repeats_and_replays_in_order() {
-        held(&LOG).clear();
+        LOG.with_borrow_mut(|log| log.clear());
         let mut f = Front::default();
         f.begin(0, std::ptr::null());
         f.put(OP_TOPOLOGY, &[4]);
@@ -1761,7 +1848,138 @@ mod tests {
         rec.run();
         rec.wait();
 
-        let ops = std::mem::take(&mut *held(&LOG));
+        let ops = LOG.with_borrow_mut(std::mem::take);
         assert_eq!(ops, vec![OP_RESET, OP_TOPOLOGY, OP_TOPOLOGY, OP_DRAW, OP_DRAW, OP_CLOSE]);
+    }
+
+    #[test]
+    fn thin_upload_pointer_stability_zeroing_and_slab_reuse() {
+        LOG.with_borrow_mut(|log| log.clear());
+        let mut f = Front::default();
+        f.begin(0, std::ptr::null());
+
+        let p1 = f.allocate_upload(256, 64);
+        assert!(!p1.is_null());
+        assert_eq!(p1 as usize % 64, 0);
+        // SAFETY: `p1` points to 256 zero-initialized bytes in the active slab.
+        unsafe {
+            assert!(std::slice::from_raw_parts(p1, 256).iter().all(|&b| b == 0));
+            std::ptr::write_bytes(p1, 0xA5, 256);
+        }
+
+        // Second allocation hits the same slab (no new slab, disjoint pointer).
+        let p2 = f.allocate_upload(512, 256);
+        assert!(!p2.is_null());
+        assert_eq!(p2 as usize % 256, 0);
+        assert!(p2 as usize >= p1 as usize + 256);
+        // SAFETY: `p1` remains intact and `p2` is zeroed.
+        unsafe {
+            assert!(std::slice::from_raw_parts(p1, 256).iter().all(|&b| b == 0xA5));
+            assert!(std::slice::from_raw_parts(p2, 512).iter().all(|&b| b == 0));
+            std::ptr::write_bytes(p2, 0x5A, 512);
+        }
+
+        // Oversized allocation gets its own slab without disturbing `p1`/`p2` or the active slab.
+        let big = f.allocate_upload(super::super::UPLOAD_CHUNK + 128, 64);
+        assert!(!big.is_null());
+        assert_eq!(big as usize % 64, 0);
+
+        // Next small allocation still bump-allocates from the existing 64 KiB slab.
+        let p3 = f.allocate_upload(128, 16);
+        assert!(!p3.is_null());
+        assert!(p3 as usize >= p2 as usize + 512);
+        // SAFETY: prior pointers are still valid and unmodified.
+        unsafe {
+            assert!(std::slice::from_raw_parts(p1, 256).iter().all(|&b| b == 0xA5));
+            assert!(std::slice::from_raw_parts(p2, 512).iter().all(|&b| b == 0x5A));
+        }
+
+        f.close();
+        assert!(f.upload_slab.is_none(), "close() releases Front's slab reference");
+
+        let rec = f.recording.clone().unwrap();
+        rec.run();
+        rec.wait();
+
+        let ops = LOG.with_borrow_mut(std::mem::take);
+        assert_eq!(
+            ops,
+            vec![OP_RESET, OP_UPLOAD, OP_UPLOAD_RANGE, OP_UPLOAD, OP_UPLOAD_RANGE, OP_CLOSE]
+        );
+
+        // Next recording reuses the recycled slab from UPLOAD_POOL and zeroes it before returning.
+        f.begin(0, std::ptr::null());
+        let p4 = f.allocate_upload(256, 64);
+        assert!(!p4.is_null());
+        // SAFETY: `p4` is zeroed even when backed by a recycled dirty slab.
+        unsafe {
+            assert!(std::slice::from_raw_parts(p4, 256).iter().all(|&b| b == 0));
+        }
+        f.leave();
+    }
+
+    #[test]
+    fn thin_upload_abandon_frees_slabs_without_leak() {
+        // 1. Abandon while OP_UPLOAD is still in `Front::words` (unhanded).
+        let mut f = Front::default();
+        f.begin(0, std::ptr::null());
+        let p = f.allocate_upload(128, 16);
+        assert!(!p.is_null());
+        let weak1 = Arc::downgrade(f.upload_slab.as_ref().expect("slab active"));
+        assert_eq!(weak1.strong_count(), 2, "Front + OP_UPLOAD packet hold slab");
+        f.leave();
+        assert_eq!(weak1.strong_count(), 0, "unhanded abandon must not leak UploadSlab");
+
+        // 2. Abandon after hand_over: worker runs with `abandoned = true` and releases slab.
+        f.begin(0, std::ptr::null());
+        let p2 = f.allocate_upload(128, 16);
+        assert!(!p2.is_null());
+        let weak2 = Arc::downgrade(f.upload_slab.as_ref().expect("slab active"));
+        let rec = f.recording.clone().unwrap();
+        f.hand_over();
+        rec.abandoned.store(true, Release);
+        rec.run();
+        // Remove the test recording from READY so global test state stays clean.
+        held(&READY).retain(|r| !Arc::ptr_eq(r, &rec));
+        drop(rec);
+        f.leave();
+        assert_eq!(weak2.strong_count(), 0, "handed abandon must not leak UploadSlab");
+
+        // 3. Recording dropped with untranslated chunk in `inner.chunks` releases slab.
+        f.begin(0, std::ptr::null());
+        let p3 = f.allocate_upload(128, 16);
+        assert!(!p3.is_null());
+        let weak3 = Arc::downgrade(f.upload_slab.as_ref().expect("slab active"));
+        let rec3 = f.recording.clone().unwrap();
+        f.hand_over();
+        held(&READY).retain(|r| !Arc::ptr_eq(r, &rec3));
+        f.upload_slab = None;
+        f.recording = None;
+        drop(rec3);
+        assert_eq!(weak3.strong_count(), 0, "Recording::drop must free untranslated UploadSlab");
+    }
+
+    #[test]
+    fn tls_words_cache_bounded_cap() {
+        TLS_WORDS.with_borrow_mut(|v| v.clear());
+        {
+            let mut global = held(&WORDS);
+            global.clear();
+            for _ in 0..16 {
+                global.push(Vec::with_capacity(CHUNK + 256));
+            }
+        }
+        // First take_words() pops 1 and refills TLS up to TLS_WORDS_CAP.
+        let _w0 = take_words();
+        let tls_len = TLS_WORDS.with_borrow(|v| v.len());
+        assert_eq!(tls_len, TLS_WORDS_CAP);
+        assert_eq!(held(&WORDS).len(), 16 - 1 - TLS_WORDS_CAP);
+
+        // Next TLS_WORDS_CAP calls drain TLS without touching WORDS.
+        for _ in 0..TLS_WORDS_CAP {
+            let _w = take_words();
+        }
+        assert_eq!(TLS_WORDS.with_borrow(|v| v.len()), 0);
+        assert_eq!(held(&WORDS).len(), 16 - 1 - TLS_WORDS_CAP);
     }
 }
