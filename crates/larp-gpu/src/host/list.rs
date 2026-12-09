@@ -1575,13 +1575,14 @@ impl HostList {
         self.deferred().open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, object))
     }
 
-    /// The buffer objects noted by [`HostList::note_open_use`] since the
-    /// reset, taken (at the list's submission).
-    pub(crate) fn take_open_uses(&self) -> Vec<std::sync::Arc<crate::bufobj::Object>> {
+    /// Drains the buffer objects noted by [`HostList::note_open_use`] since the
+    /// reset into `dst` (at the list's submission), retaining `open_uses`'s
+    /// capacity across recordings.
+    pub(crate) fn drain_open_uses_into(&self, dst: &mut Vec<std::sync::Arc<crate::bufobj::Object>>) {
         if !self.has_open_uses.swap(false, Ordering::AcqRel) {
-            return Vec::new();
+            return;
         }
-        std::mem::take(&mut self.deferred().open_uses)
+        dst.extend(self.deferred().open_uses.drain(..));
     }
 
     /// What the list's refreshes are at: its number and how often

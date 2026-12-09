@@ -11019,27 +11019,46 @@ impl Host {
         // upload lands ahead of all of them and reads the same title memory.
         {
             let _zone = larp_tracy::zone!("submit: open_uses");
-            SENT_OBJECTS.with_borrow_mut(|sent| sent.clear());
-            for l in runs.iter() {
-                // Diagnostics: the list's uses of textures against the title's
-                // barriers, in the order of submission.
-                #[cfg(feature = "diagnostics")]
-                crate::barriers::submitted(l);
-                let used = l.take_open_uses();
-                for object in used.iter().filter(|o| o.in_class()) {
-                    if !SENT_OBJECTS.with_borrow_mut(|sent| sent.first(object)) {
-                        continue;
-                    }
-                    crate::bufobj::lock_event(object);
-                    if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
-                        crate::bufobj::sent_at_submission(object.len as u64);
-                    }
-                }
-                #[cfg(feature = "diagnostics")]
-                if !used.is_empty() {
-                    crate::bufobj::submitting(used);
+            struct ClearScratch;
+            impl Drop for ClearScratch {
+                fn drop(&mut self) {
+                    OPEN_USES_LIST.with_borrow_mut(|v| v.clear());
+                    OPEN_USES_UNIQUE.with_borrow_mut(|v| v.clear());
                 }
             }
+            let _clear = ClearScratch;
+            SENT_OBJECTS.with_borrow_mut(|sent| sent.clear());
+            OPEN_USES_UNIQUE.with_borrow_mut(|unique| {
+                unique.clear();
+                OPEN_USES_LIST.with_borrow_mut(|used| {
+                    for l in runs.iter() {
+                        // Diagnostics: the list's uses of textures against the title's
+                        // barriers, in the order of submission.
+                        #[cfg(feature = "diagnostics")]
+                        crate::barriers::submitted(l);
+                        used.clear();
+                        l.drain_open_uses_into(used);
+                        if used.is_empty() {
+                            continue;
+                        }
+                        SENT_OBJECTS.with_borrow_mut(|sent| {
+                            for object in used.iter().filter(|o| o.in_class()) {
+                                if sent.first(object) {
+                                    crate::bufobj::lock_event(object);
+                                    unique.push(object.clone());
+                                }
+                            }
+                        });
+                        #[cfg(feature = "diagnostics")]
+                        crate::bufobj::submitting(used.clone());
+                    }
+                    used.clear();
+                });
+                crate::shadow::objects_written_batch(unique, |bytes| {
+                    crate::bufobj::sent_at_submission(bytes);
+                });
+                unique.clear();
+            });
         }
         #[cfg(feature = "diagnostics")]
         crate::bufobj::check::sweep();
@@ -13510,53 +13529,69 @@ pub(crate) fn is_nvidia_blackwell_description(description: &str) -> bool {
 pub(crate) mod wait_test_support;
 
 /// The buffer objects already sent up in this submission. About two a
-/// submission (14,768 sends over 6,971 submissions in a 30 s capture), so a
-/// list checked in order, kept between submissions so it allocates once.
+/// submission (14,768 sends over 6,971 submissions in a 30 s capture), so an
+/// inline distinct array (zero heap alloc) that spills to a reusable `FastSet`
+/// on burst submissions and returns to the inline path on [`Self::clear`].
+const SENT_ONCE_SMALL_CAP: usize = 16;
 
 struct SentOnce<T> {
-    small: Vec<*const T>,
-    overflow: Option<std::collections::HashSet<usize>>,
+    small: [usize; SENT_ONCE_SMALL_CAP],
+    len: usize,
+    overflow: Option<FastSet<usize>>,
+    using_overflow: bool,
+    _marker: std::marker::PhantomData<*const T>,
 }
 
 impl<T> SentOnce<T> {
-    const SMALL_CAP: usize = 16;
-
     const fn new() -> Self {
-        Self { small: Vec::new(), overflow: None }
+        Self {
+            small: [0; SENT_ONCE_SMALL_CAP],
+            len: 0,
+            overflow: None,
+            using_overflow: false,
+            _marker: std::marker::PhantomData,
+        }
     }
 
     fn clear(&mut self) {
-        self.small.clear();
-        if let Some(set) = &mut self.overflow {
-            set.clear();
+        self.len = 0;
+        if self.using_overflow {
+            if let Some(set) = &mut self.overflow {
+                set.clear();
+            }
+            self.using_overflow = false;
         }
     }
 
     /// True the first time `object` (by allocation) is seen since [`Self::clear`].
     fn first(&mut self, object: &std::sync::Arc<T>) -> bool {
-        let at = std::sync::Arc::as_ptr(object);
-        if let Some(set) = &mut self.overflow {
-            return set.insert(at as usize);
+        let at = std::sync::Arc::as_ptr(object) as usize;
+        if self.using_overflow {
+            return self.overflow.as_mut().expect("overflow active").insert(at);
         }
-        if self.small.contains(&at) {
+        if self.small[..self.len].contains(&at) {
             return false;
         }
-        if self.small.len() < Self::SMALL_CAP {
-            self.small.push(at);
+        if self.len < SENT_ONCE_SMALL_CAP {
+            self.small[self.len] = at;
+            self.len += 1;
             return true;
         }
-        let mut set = std::collections::HashSet::with_capacity(Self::SMALL_CAP * 2);
-        for &p in &self.small {
-            set.insert(p as usize);
+        let set = self.overflow.get_or_insert_with(|| {
+            FastSet::with_capacity_and_hasher(SENT_ONCE_SMALL_CAP * 2, Default::default())
+        });
+        for &p in &self.small[..self.len] {
+            set.insert(p);
         }
-        set.insert(at as usize);
-        self.overflow = Some(set);
-        true
+        self.using_overflow = true;
+        set.insert(at)
     }
 }
 
 thread_local! {
     static SENT_OBJECTS: std::cell::RefCell<SentOnce<crate::bufobj::Object>> = const { std::cell::RefCell::new(SentOnce::new()) };
+    static OPEN_USES_LIST: std::cell::RefCell<Vec<std::sync::Arc<crate::bufobj::Object>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static OPEN_USES_UNIQUE: std::cell::RefCell<Vec<std::sync::Arc<crate::bufobj::Object>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -13579,6 +13614,51 @@ mod sent_once_tests {
         assert_eq!(sends, 3);
         sent.clear();
         assert!(sent.first(&shared), "a new submission sends it again");
+    }
+
+    /// Grouped duplicates stay within the inline path without spilling, and
+    /// spilling past `SMALL_CAP` deduplicates accurately and returns to the
+    /// inline path after `clear()`.
+    #[test]
+    fn sent_once_grouped_duplicates_and_spill_recovery() {
+        let mut sent = SentOnce::new();
+        let a = Arc::new(10u32);
+        let b = Arc::new(20u32);
+        let mut sends = 0;
+        for _ in 0..64 {
+            if sent.first(&a) {
+                sends += 1;
+            }
+        }
+        for _ in 0..64 {
+            if sent.first(&b) {
+                sends += 1;
+            }
+        }
+        assert_eq!(sends, 2);
+        assert!(!sent.using_overflow);
+
+        sent.clear();
+        let objs: Vec<Arc<u32>> = (0..32).map(Arc::new).collect();
+        let mut unique = 0;
+        for o in &objs {
+            if sent.first(o) {
+                unique += 1;
+            }
+        }
+        assert_eq!(unique, 32);
+        assert!(sent.using_overflow);
+        // Duplicates across a second list in the same submission are skipped.
+        for o in &objs {
+            assert!(!sent.first(o));
+        }
+
+        // Clearing resets back to the inline path while keeping the set warm.
+        sent.clear();
+        assert!(!sent.using_overflow);
+        assert!(sent.first(&objs[0]));
+        assert!(!sent.first(&objs[0]));
+        assert!(!sent.using_overflow);
     }
 
     #[test]

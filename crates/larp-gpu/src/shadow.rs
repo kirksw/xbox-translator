@@ -3629,6 +3629,51 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
     }
 }
 
+/// Batched [`object_written`] for a submission's deduplicated `open_uses`:
+/// acquires `BUFFERS` read lock once for the entire slice, drops it before
+/// running `owned_upload` (preserving `shadow.upload_lock -> OWNED_SENDS`),
+/// and invokes `on_sent(bytes)` for each object whose shadow was uploaded.
+pub(crate) fn objects_written_batch(
+    objects: &[Arc<crate::bufobj::Object>],
+    mut on_sent: impl FnMut(u64),
+) {
+    if objects.is_empty() {
+        return;
+    }
+    thread_local! {
+        static RESOLVED: std::cell::RefCell<Vec<(Arc<Shadow>, u64)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    struct ClearOnDrop;
+    impl Drop for ClearOnDrop {
+        fn drop(&mut self) {
+            RESOLVED.with_borrow_mut(|v| v.clear());
+        }
+    }
+    let _clear = ClearOnDrop;
+    RESOLVED.with_borrow_mut(|resolved| {
+        resolved.clear();
+        {
+            let map = buffers();
+            for object in objects {
+                let start = object.start as u64;
+                if let Some(shadow) = map
+                    .range((start, 0)..=(start, usize::MAX))
+                    .find(|(_, e)| e.object.as_ref().is_some_and(|o| Arc::ptr_eq(o, object)))
+                    .and_then(|(_, e)| e.shadow.clone())
+                    .filter(|s| s.uploaded.is_some())
+                {
+                    resolved.push((shadow, object.len as u64));
+                }
+            }
+        }
+        for (shadow, bytes) in resolved.drain(..) {
+            owned_upload(&shadow, Upload::Written);
+            on_sent(bytes);
+        }
+    });
+}
+
 /// The taken buffer at `start` (`crate::wcheap`) closed a write lock: the
 /// whole buffer goes up from title memory to its copy, ordered before the
 /// next submission ([`owned_sends`]), or when the copy is made if it is not
