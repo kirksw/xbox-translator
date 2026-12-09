@@ -399,6 +399,8 @@ fn test_readback(buf: &[u8]) -> Arc<Readback> {
         landed_sent: AtomicU64::new(0),
         sent: AtomicU64::new(0),
         seq: AtomicU64::new(0),
+        open_locks: std::sync::atomic::AtomicU32::new(0),
+        landed_during_lock: AtomicBool::new(false),
         title_io: Mutex::new(()),
         hash: Mutex::new(Some(*blake3::hash(buf).as_bytes())),
         #[cfg(feature = "diagnostics")]
@@ -640,4 +642,75 @@ fn disjoint_cpu_unlock_during_active_landing_is_uploaded_after_landing_finishes(
         rb.compare_seqlocked(|| Some(final_hash)),
         Compared::Equal(final_hash, 4)
     );
+}
+
+#[test]
+fn landing_completing_before_closing_does_not_absorb_open_lock_cpu_write() {
+    use std::sync::Barrier;
+
+    const LEN: usize = 256;
+    let storage: Arc<Vec<std::sync::atomic::AtomicU8>> =
+        Arc::new((0..LEN).map(|_| std::sync::atomic::AtomicU8::new(0x10)).collect());
+    let init = vec![0x10u8; LEN];
+    let rb = test_readback(&init);
+
+    let cpu_wrote = Arc::new(Barrier::new(2));
+    let land_finished = Arc::new(Barrier::new(2));
+
+    // Title opens a lock (even a mode-1 read lock, as with VFX triangle records),
+    // writes disjoint CPU bytes, and holds the lock open while `land()` runs to
+    // completion and publishes an even `seq` whose hash absorbs those CPU bytes.
+    rb.begin_lock();
+
+    let land_thread = {
+        let rb = rb.clone();
+        let storage = storage.clone();
+        let cpu_wrote = cpu_wrote.clone();
+        let land_finished = land_finished.clone();
+        std::thread::spawn(move || {
+            cpu_wrote.wait();
+            let _io = rb.title_io.lock().unwrap_or_else(|e| e.into_inner());
+            rb.begin_land();
+            for dst in &storage[0..16] {
+                dst.store(0xBB, Relaxed);
+            }
+            let mut snap = [0u8; LEN];
+            for (dst, src) in snap.iter_mut().zip(storage.iter()) {
+                *dst = src.load(Relaxed);
+            }
+            rb.finish_land(Some(*blake3::hash(&snap).as_bytes()));
+            drop(_io);
+            land_finished.wait();
+        })
+    };
+
+    // CPU writes disjoint bytes in [128..144] while holding the lock.
+    for dst in &storage[128..144] {
+        dst.store(0xDD, Relaxed);
+    }
+    cpu_wrote.wait();
+    // Wait until `land()` has completely finished and published even `seq = 2`.
+    land_finished.wait();
+    land_thread.join().unwrap();
+
+    // Even though `seq` is now even and `title_hash` matches the landed hash
+    // (Equal), `should_upload_on_close` must detect the overlapping landing and
+    // force a conservative upload so the disjoint CPU bytes are not lost.
+    let action = rb.should_upload_on_close(|| {
+        let mut snap = [0u8; LEN];
+        for (dst, src) in snap.iter_mut().zip(storage.iter()) {
+            *dst = src.load(Relaxed);
+        }
+        Some(*blake3::hash(&snap).as_bytes())
+    });
+    assert_eq!(action, CloseAction::UploadContested);
+
+    let mut uploaded = vec![0u8; LEN];
+    rb.snapshot_for_upload(&mut uploaded, |out| {
+        for (dst, src) in out.iter_mut().zip(storage.iter()) {
+            *dst = src.load(Relaxed);
+        }
+    });
+    assert!(uploaded[0..16].iter().all(|&b| b == 0xBB));
+    assert!(uploaded[128..144].iter().all(|&b| b == 0xDD));
 }

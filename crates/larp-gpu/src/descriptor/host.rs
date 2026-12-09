@@ -3452,8 +3452,11 @@ fn cached_format_support(
         return Some(D3D12_FORMAT_SUPPORT1((cached & 0xFFFF_FFFF) as i32));
     }
     let support = query()?;
-    slot.store(PRESENT | u64::from(support.0 as u32), Ordering::Release);
-    Some(support)
+    let encoded = PRESENT | u64::from(support.0 as u32);
+    match slot.compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => Some(support),
+        Err(existing) => Some(D3D12_FORMAT_SUPPORT1((existing & 0xFFFF_FFFF) as i32)),
+    }
 }
 
 /// Typed buffer views need the device's format support as well as a legal

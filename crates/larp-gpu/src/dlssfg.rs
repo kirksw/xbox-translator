@@ -2241,47 +2241,79 @@ impl ForStreamline {
         previous: Option<Option<StreamlineView>>,
         sizes_changed: bool,
     ) -> (crate::slfg::abi::Constants, bool) {
-        use crate::slfg::abi;
-        let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
-        let (earlier, camera_changed) = streamline_history_step(previous, self.view);
-        let reset = self.reset || sizes_changed || camera_changed;
-        let (camera, used_camera) = StreamlineCameraConstants::of(
-            self.view.as_ref().map(|v| &v.0),
-            earlier.as_ref().map(|v| &v.0),
+        build_streamline_constants(
             &self.projection,
-            reset,
-        );
-        let [right, up, forward, at] = camera.axes;
-        let constants = abi::Constants {
-            base: abi::BaseStructure::new(abi::CONSTANTS, 2),
-            camera_view_to_clip: camera.to_clip,
-            clip_to_camera_view: camera.from_clip,
-            clip_to_lens_clip: IDENTITY,
-            clip_to_prev_clip: camera.clip_to_prev_clip,
-            prev_clip_to_clip: camera.prev_clip_to_clip,
-            jitter_offset: self.jitter,
-            mvec_scale: [0, 1].map(|i| scale(self.vectors_scale[i]) / self.vectors_size[i] as f32),
-            camera_pinhole_offset: [0.0, 0.0],
-            camera_pos: at,
-            camera_up: up,
-            camera_right: right,
-            camera_fwd: forward,
-            camera_near: camera.near,
-            camera_far: camera.far,
-            camera_fov: camera.fov,
-            camera_aspect_ratio: camera.aspect,
-            motion_vectors_invalid_value: 0.0,
-            depth_inverted: abi::boolean(self.depth_inverted),
-            camera_motion_included: abi::TRUE,
-            motion_vectors_3d: abi::FALSE,
-            reset: abi::boolean(reset),
-            orthographic_projection: abi::FALSE,
-            motion_vectors_dilated: abi::FALSE,
-            motion_vectors_jittered: abi::boolean(self.vectors_jittered),
-            min_relative_linear_depth_object_separation: 40.0,
-        };
-        (constants, used_camera)
+            self.view,
+            previous,
+            sizes_changed,
+            self.reset,
+            self.jitter,
+            self.vectors_scale,
+            self.vectors_size,
+            self.depth_inverted,
+            self.vectors_jittered,
+        )
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_streamline_constants(
+    projection: &StreamlineProjection,
+    now: Option<StreamlineView>,
+    previous: Option<Option<StreamlineView>>,
+    sizes_changed: bool,
+    title_reset: bool,
+    jitter: [f32; 2],
+    vectors_scale: [f32; 2],
+    vectors_size: [u32; 2],
+    depth_inverted: bool,
+    vectors_jittered: bool,
+) -> (crate::slfg::abi::Constants, bool) {
+    use crate::slfg::abi;
+    let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
+    let (earlier, candidate_camera_changed) = streamline_history_step(previous, now);
+    let preliminary_reset = title_reset || sizes_changed || candidate_camera_changed;
+    let (camera, used_camera) = StreamlineCameraConstants::of(
+        now.as_ref().map(|v| &v.0),
+        earlier.as_ref().map(|v| &v.0),
+        projection,
+        preliminary_reset,
+    );
+    // Compute final reset from the *effective* camera mode so a transition
+    // from a committed camera to a non-finite projection-only fallback still
+    // sets `reset = TRUE` (with IDENTITY clip-to-clip transforms).
+    let effective_camera_changed = previous.map(|p| p.is_some()) != Some(used_camera);
+    let reset = title_reset || sizes_changed || effective_camera_changed;
+    let [right, up, forward, at] = camera.axes;
+    let constants = abi::Constants {
+        base: abi::BaseStructure::new(abi::CONSTANTS, 2),
+        camera_view_to_clip: camera.to_clip,
+        clip_to_camera_view: camera.from_clip,
+        clip_to_lens_clip: IDENTITY,
+        clip_to_prev_clip: camera.clip_to_prev_clip,
+        prev_clip_to_clip: camera.prev_clip_to_clip,
+        jitter_offset: jitter,
+        mvec_scale: [0, 1].map(|i| scale(vectors_scale[i]) / vectors_size[i] as f32),
+        camera_pinhole_offset: [0.0, 0.0],
+        camera_pos: at,
+        camera_up: up,
+        camera_right: right,
+        camera_fwd: forward,
+        camera_near: camera.near,
+        camera_far: camera.far,
+        camera_fov: camera.fov,
+        camera_aspect_ratio: camera.aspect,
+        motion_vectors_invalid_value: 0.0,
+        depth_inverted: abi::boolean(depth_inverted),
+        camera_motion_included: abi::TRUE,
+        motion_vectors_3d: abi::FALSE,
+        reset: abi::boolean(reset),
+        orthographic_projection: abi::FALSE,
+        motion_vectors_dilated: abi::FALSE,
+        motion_vectors_jittered: abi::boolean(vectors_jittered),
+        min_relative_linear_depth_object_separation: 40.0,
+    };
+    (constants, used_camera)
 }
 
 #[cfg(test)]
@@ -2463,13 +2495,28 @@ mod streamline_camera_tests {
         assert_eq!(c_reset.clip_to_prev_clip, IDENTITY);
         assert_eq!(c_reset.prev_clip_to_clip, IDENTITY);
 
-        // Non-finite camera matrix falls back to projection-only and reports used_camera=false.
+        // Non-finite camera matrix falls back to projection-only, reports
+        // used_camera=false, and sets ABI `reset = TRUE` when transitioning
+        // away from a previously committed camera.
         let mut bad = cam3;
         bad.to_clip[0][0] = f64::INFINITY;
-        let (c_bad, used_bad) = StreamlineCameraConstants::of(Some(&bad), Some(&cam2), &proj, false);
+        let (abi_bad, used_bad) = super::build_streamline_constants(
+            &proj,
+            Some(StreamlineView(bad)),
+            Some(Some(StreamlineView(cam2))),
+            false,
+            false,
+            [0.0, 0.0],
+            [1.0, 1.0],
+            [1280, 720],
+            true,
+            false,
+        );
         assert!(!used_bad);
-        assert_eq!(c_bad.clip_to_prev_clip, IDENTITY);
-        assert_eq!(c_bad.to_clip, proj.to_clip);
+        assert_eq!(abi_bad.reset, crate::slfg::abi::TRUE);
+        assert_eq!(abi_bad.clip_to_prev_clip, IDENTITY);
+        assert_eq!(abi_bad.prev_clip_to_clip, IDENTITY);
+        assert_eq!(abi_bad.camera_view_to_clip, proj.to_clip);
     }
 
     #[test]

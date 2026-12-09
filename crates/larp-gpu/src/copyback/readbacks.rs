@@ -71,6 +71,14 @@ pub(crate) struct Readback {
     /// Odd while the layer writes its title memory (a landing); moved by
     /// every landing and every upload.
     seq: AtomicU64,
+    /// Number of title locks currently open on this readback object (both
+    /// mode-1 read locks — under which the title writes VFX triangle records —
+    /// and write locks).
+    open_locks: std::sync::atomic::AtomicU32,
+    /// Set by `land()` under `title_io` (before `finish_land` publishes the
+    /// even `seq`) whenever `open_locks > 0`, so `closing()` cannot miss a
+    /// disjoint CPU write absorbed into `land()`'s whole-object hash.
+    landed_during_lock: AtomicBool,
     /// Serializes landing writes + `finish_land` against upload staging reads
     /// + `finish_upload` for this readback object (lock order: outer ->
     /// `title_io` -> `hash`; never held across WDDM/driver calls).
@@ -147,8 +155,13 @@ impl Readback {
 
     /// Publishes `hash` and ends a landing write (odd -> even `seq`) under
     /// `self.hash` so readers cannot compare a pre-landing byte snapshot
-    /// against a post-landing hash.
+    /// against a post-landing hash. Records `landed_during_lock` if any title
+    /// lock was open when the landing hashed title memory, BEFORE advancing
+    /// `seq` to even so `closing()`'s `Acquire` load of `seq` observes it.
     fn finish_land(&self, hash: Option<[u8; 32]>) {
+        if self.open_locks.load(Ordering::SeqCst) > 0 {
+            self.landed_during_lock.store(true, Ordering::Release);
+        }
         let mut slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
         *slot = hash;
         self.seq.fetch_add(1, Ordering::Release);
@@ -193,15 +206,30 @@ impl Readback {
         self.finish_upload(*blake3::hash(dst).as_bytes());
     }
 
-    /// Classifies a lock close and invokes `upload` whenever title memory
-    /// differs from the last published hash OR a concurrent landing prevented
-    /// a clean comparison (conservative upload so disjoint CPU writes during a
-    /// landing are never silently discarded).
+    /// Notes that a title lock has opened on this readback object.
+    fn begin_lock(&self) {
+        self.open_locks.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Classifies a lock close and updates open-lock tracking so any landing
+    /// that completed (and hashed title memory) while a lock was open forces a
+    /// conservative upload even if `compare_seqlocked` sees `Equal`.
     fn should_upload_on_close(&self, sample: impl FnOnce() -> Option<[u8; 32]>) -> CloseAction {
-        match self.compare_seqlocked(sample) {
+        let compared = self.compare_seqlocked(sample);
+        let prev_open = self
+            .open_locks
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .unwrap_or(0);
+        let landed_while_open = if prev_open <= 1 {
+            self.landed_during_lock.swap(false, Ordering::AcqRel)
+        } else {
+            self.landed_during_lock.load(Ordering::Acquire)
+        };
+        match compared {
             Compared::Unreadable => CloseAction::Unreadable,
-            Compared::Equal(_, _) => CloseAction::Unchanged,
             Compared::NotJudged => CloseAction::UploadContested,
+            Compared::Equal(_, _) if landed_while_open => CloseAction::UploadContested,
+            Compared::Equal(_, _) => CloseAction::Unchanged,
             Compared::Different { .. } => CloseAction::UploadChanged,
         }
     }
@@ -336,6 +364,8 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
         landed_sent: AtomicU64::new(0),
         sent: AtomicU64::new(0),
         seq: AtomicU64::new(0),
+        open_locks: std::sync::atomic::AtomicU32::new(0),
+        landed_during_lock: AtomicBool::new(false),
         title_io: Mutex::new(()),
         hash: Mutex::new(None),
         #[cfg(feature = "diagnostics")]
@@ -660,6 +690,7 @@ pub(crate) fn read_and_mark_sent(rb: &Readback, dst: &mut [u8]) {
 /// (`gbuf_readback_try_lock` sets it). A read finds title memory as it is,
 /// the newest copy landed, and is counted by what that is; nothing waits.
 pub(crate) fn locked(rb: &Readback, read: bool) {
+    rb.begin_lock();
     if !read {
         add(WRITE_LOCKS, 1);
         static SAID: std::sync::Once = std::sync::Once::new();
