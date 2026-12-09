@@ -664,10 +664,23 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
-                // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
+                // The host's f32 divide is not exact (D3D allows 2.5 ULP; NVIDIA's `1/x` is
+                // off by one ULP for some x). Where a rounding to a whole number reads the
+                // reciprocal soon after ([`Self::rcp_quantized`]) that ULP can be a
+                // whole step: the title takes `ceil(w * rcp(w / 2))` for a scale of 2, which
+                // one ULP high makes 3 (1/984 at a 1968 wide render). There the quotient is
+                // corrected to the rounded reciprocal ([`Self::rcp_rounded`]); about 1 in 90
+                // of the title's reciprocals. `v_rcp_iflag_f32` is left as it is: its common use
+                // is the unsigned divide's estimate, which the divide corrects itself (its
+                // `rcp -> mul -> cvt_u32` would match the walk and pay for nothing).
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
                 let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let r = if inst.name() == "v_rcp_f32" && self.rcp_quantized(inst) {
+                    self.rcp_rounded(a, r)
+                } else {
+                    r
+                };
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
