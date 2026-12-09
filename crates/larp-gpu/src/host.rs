@@ -12299,6 +12299,7 @@ impl Host {
             ..Default::default()
         };
         if placement.is_none()
+            && size > crate::ownedslab::LARGEST
             && let Some((heap, offset)) = crate::heaps::take_fresh(&self.device, crate::heaps::Kind::Card, size)
         {
             let mut placed_buf: Option<ID3D12Resource> = None;
