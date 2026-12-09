@@ -408,9 +408,22 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
 /// that send knows the card did not hold these bytes yet
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
+/// Exact indicator of whether any carded shadow has pending dirty ranges
+/// queued by [`Shadow::card_changed`] since the last [`card_dirty`] drain.
+/// Both `card_changed` and `card_dirty` run under `Host::submitted`, so this
+/// flag is authoritative for pre-acquiring `small_list()` before `QUEUE_ORDER`
+/// and `CARD_WORK` in `Host::card_before`.
+static CARD_HAS_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether any carded shadow has dirty ranges waiting for [`card_dirty`].
+pub(crate) fn card_has_dirty() -> bool {
+    CARD_HAS_DIRTY.load(Ordering::Acquire)
+}
+
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     let mut out = Vec::new();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    CARD_HAS_DIRTY.store(false, Ordering::Release);
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
     carded.retain(|weak| {
         let Some(shadow) = weak.upgrade() else {
@@ -3097,6 +3110,7 @@ impl Shadow {
             Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
             _ => dirty.push((from, to)),
         }
+        CARD_HAS_DIRTY.store(true, Ordering::Release);
     }
 
     /// Of a copy in the card's memory: the CPU's side (PC memory), the

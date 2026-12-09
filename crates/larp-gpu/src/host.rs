@@ -224,9 +224,11 @@ impl<L, H, P> PreSubmitCore<L, H, P> {
         execute: impl FnOnce(&L) -> Result<(), E>,
         keep: impl FnOnce(L, Vec<H>),
         mut run_post: impl FnMut(P),
-    ) -> Result<bool, E> {
+    ) -> Result<bool, (E, L, Vec<H>, Vec<P>)> {
         let executed = if let Some(list) = self.list {
-            execute(&list)?;
+            if let Err(e) = execute(&list) {
+                return Err((e, list, self.held, self.post));
+            }
             keep(list, self.held);
             true
         } else {
@@ -271,6 +273,7 @@ enum PreSubmitPost {
 #[derive(Default)]
 struct PreSubmitBatch {
     core: PreSubmitCore<Small, std::sync::Arc<crate::shadow::Shadow>, PreSubmitPost>,
+    has_tex_gpu: bool,
 }
 
 impl PreSubmitBatch {
@@ -283,6 +286,10 @@ impl PreSubmitBatch {
             small
         });
         list
+    }
+
+    fn mark_tex_gpu(&mut self) {
+        self.has_tex_gpu = true;
     }
 
     fn is_mips_drained(&self, hosted: &crate::texevents::Hosted) -> bool {
@@ -301,23 +308,37 @@ impl PreSubmitBatch {
         self.core.push_post(post);
     }
 
-    fn flush(self, host: &Host, number: u64) {
+    fn flush(self, host: &Host, number: u64, hitch_on: bool) {
         let _zone = larp_tracy::zone!("submit: pre_batch_flush");
+        let has_tex_gpu = self.has_tex_gpu;
         let res = self.core.flush(
             |(_, list)| {
+                let t_exec = (hitch_on && has_tex_gpu).then(std::time::Instant::now);
                 crate::cardzones::layer_close(list);
+                let mut submitted_to_queue = false;
                 // SAFETY: `list` is open on this thread's allocator; all
                 // referenced textures, shadows, and upload buffers are kept
                 // alive by `self.core.held` and `self.core.post` until after
                 // `ExecuteCommandLists` succeeds and are then retired for
                 // submission `number`.
-                unsafe {
+                let exec = unsafe {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        host.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        let cmd: ID3D12CommandList = list.cast()?;
+                        host.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(cmd)]);
+                        submitted_to_queue = true;
+                        // `ExecuteCommandLists` returns `void`; check
+                        // `GetDeviceRemovedReason()` immediately so observable
+                        // queue rejection / device loss fails closed before
+                        // publishing `drained` / `set_sent` / `handle_sent` / `remake`.
+                        host.device.GetDeviceRemovedReason()?;
                         Ok(())
                     })
+                };
+                if let Some(t) = t_exec {
+                    present::hitch_add(present::HITCH_TEX_SEND, t.elapsed().as_micros() as u64);
                 }
+                exec.map_err(|e| (e, submitted_to_queue))
             },
             |small, held| {
                 host.card_sent(crate::queues::GRAPHICS);
@@ -331,6 +352,7 @@ impl PreSubmitBatch {
                     }
                 }
                 PreSubmitPost::Mips { seen, shows, buffers } => {
+                    let t_tex = hitch_on.then(std::time::Instant::now);
                     for h in &seen {
                         h.drained();
                     }
@@ -353,8 +375,12 @@ impl PreSubmitBatch {
                             crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
                         }
                     }
+                    if let Some(t) = t_tex {
+                        present::hitch_add(present::HITCH_TEX_SEND, t.elapsed().as_micros() as u64);
+                    }
                 }
                 PreSubmitPost::TextureDrain { sent, uploads, mirrors } => {
+                    let t_tex = hitch_on.then(std::time::Instant::now);
                     for h in &sent {
                         h.set_sent(number);
                     }
@@ -366,9 +392,16 @@ impl PreSubmitBatch {
                     for handle in mirrors {
                         crate::descriptor::mirror_now(handle);
                     }
+                    if let Some(t) = t_tex {
+                        present::hitch_add(present::HITCH_TEX_SEND, t.elapsed().as_micros() as u64);
+                    }
                 }
                 PreSubmitPost::TextureFinish => {
+                    let t_tex = hitch_on.then(std::time::Instant::now);
                     Host::texture_send_finish();
+                    if let Some(t) = t_tex {
+                        present::hitch_add(present::HITCH_TEX_SEND, t.elapsed().as_micros() as u64);
+                    }
                 }
                 PreSubmitPost::ReadbackRelease { bytes, buffers } => {
                     if !buffers.is_empty() {
@@ -382,21 +415,54 @@ impl PreSubmitBatch {
                 }
             },
         );
-        if let Err(e) = res {
+        if let Err(((e, submitted_to_queue), small, held, post)) = res {
+            if submitted_to_queue {
+                // Keep submitted command list, allocator lease, and referenced
+                // upload/shadow payloads pinned during fatal device-loss teardown.
+                std::mem::forget((small, held, post));
+            }
             fail(format_args!("pre-submission graphics batch could not be sent ({e})"));
         }
     }
 }
 
+/// Closes an unused pre-acquired [`Small`] list and returns it to `SMALL_LISTS`
+/// at submission `0` (`<= FINISHED`) so the next `small_list()` immediately
+/// reuses it without ever submitting it to the GPU.
+fn return_unused_small((lease, list): Small) {
+    // SAFETY: `list` is open on this thread's allocator with no commands recorded.
+    if unsafe { list.Close() }.is_ok() {
+        keep_small(0, (lease, list), Vec::new());
+    }
+}
+
 /// Returns `true` if any key in `dirty` appears as either `(src, dst)` in
-/// `copies`. Used by `Host::card_before` to decide whether `dirty` and
-/// `copies` can safely share one graphics command list without interfering
-/// with D3D12 implicit resource-state decay between the two phases.
-fn keys_overlap(dirty: &[usize], copies: &[(usize, usize)]) -> bool {
-    if dirty.is_empty() || copies.is_empty() {
+/// `copies`. Uses an 8-slot inline stack array for the common small-`dirty`
+/// case (zero heap allocation) and spills to `FastSet` for larger inputs
+/// (`O(N + M)`).
+fn keys_overlap(
+    dirty: impl ExactSizeIterator<Item = usize>,
+    mut copies: impl Iterator<Item = (usize, usize)>,
+) -> bool {
+    const INLINE_CAP: usize = 8;
+    let len = dirty.len();
+    if len == 0 {
         return false;
     }
-    copies.iter().any(|&(src, dst)| dirty.contains(&src) || dirty.contains(&dst))
+    if len <= INLINE_CAP {
+        let mut inline = [0usize; INLINE_CAP];
+        let mut count = 0usize;
+        for k in dirty {
+            inline[count] = k;
+            count += 1;
+        }
+        let slice = &inline[..count];
+        copies.any(|(src, dst)| slice.contains(&src) || slice.contains(&dst))
+    } else {
+        let mut set = FastSet::with_capacity_and_hasher(len, Default::default());
+        set.extend(dirty);
+        copies.any(|(src, dst)| set.contains(&src) || set.contains(&dst))
+    }
 }
 
 /// Copies were sent to the copy queue ([`Host::copy_send`]) that its fence
@@ -7237,14 +7303,24 @@ impl Host {
     /// it is closed and sent.
     fn small_list(&self) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
+        let mut dropped_leases = Vec::new();
+        let mut dropped_held = Vec::new();
         let kept = {
             let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back.
-            for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                *lease = None;
+            // Those whose submission has finished give their allocators back
+            // (and drop their held shadow Arcs) outside the `SMALL_LISTS` lock.
+            for (_, lease, _, held) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
+                if let Some(l) = lease.take() {
+                    dropped_leases.push(l);
+                }
+                if !held.is_empty() {
+                    dropped_held.push(std::mem::take(held));
+                }
             }
             pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
         };
+        drop(dropped_leases);
+        drop(dropped_held);
         let list = match kept {
             Some(list) => list,
             None => self.closed_list(crate::allocators::DIRECT)?,
@@ -8093,6 +8169,7 @@ impl Host {
                 let to_read: Vec<D3D12_RESOURCE_BARRIER> =
                     textures.iter().map(|(_, texture)| transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, read)).collect();
                 sent_hosted = textures.iter().map(|(h, _)| (*h).clone()).collect();
+                batch.mark_tex_gpu();
                 let list = batch.open(self, "no host list for the texture events' uploads");
                 // SAFETY: `list` is open on this thread's allocator; textures
                 // and upload buffers stay alive in `PreSubmitPost::TextureDrain`
@@ -8265,6 +8342,7 @@ impl Host {
         }
         self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
         if let Some(batch) = batch {
+            batch.mark_tex_gpu();
             let list = batch.open(self, "no host list for the mip handles' copies");
             let mut seen: Vec<Seen> = Vec::new();
             let mut shows = Vec::new();
@@ -8807,6 +8885,44 @@ impl Host {
                 Some((latest, named))
             })
             .flatten();
+        // The submission's copies between host copies ([`copy_late`],
+        // [`refresh_late`]). Taken from TLS before `QUEUE_ORDER` / `CARD_WORK`.
+        let copies = CARD_COPIES.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        // Declared before `order` and `work_guard` so any unused pre-acquired
+        // `Small` lists are closed and returned *after* both locks are dropped.
+        struct UnusedSmalls([Option<Small>; 2]);
+        impl Drop for UnusedSmalls {
+            fn drop(&mut self) {
+                for slot in &mut self.0 {
+                    if let Some(small) = slot.take() {
+                        return_unused_small(small);
+                    }
+                }
+            }
+        }
+        let mut pre_sync = UnusedSmalls([None, None]);
+        if pre_batch {
+            let has_dirty = crate::shadow::card_has_dirty();
+            if declared.is_empty() && !has_dirty && copies.is_empty() {
+                return None;
+            }
+            // Pre-acquire graphics copy lists outside `QUEUE_ORDER` and
+            // `CARD_WORK` so no D3D12 allocator reset/creation ever runs under
+            // those locks.
+            let want_dirty = has_dirty || !declared.is_empty();
+            if want_dirty || !copies.is_empty() {
+                let Some(first) = self.small_list() else {
+                    fail(format_args!("no host list to bring host copies in the card's memory up to date"));
+                };
+                pre_sync.0[0] = Some(first);
+            }
+            if want_dirty && !copies.is_empty() {
+                let Some(second) = self.small_list() else {
+                    fail(format_args!("no host list for copies between host copies on the card"));
+                };
+                pre_sync.0[1] = Some(second);
+            }
+        }
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = late().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
@@ -8818,14 +8934,11 @@ impl Host {
             None => 0,
         };
         let mut dirty = crate::shadow::card_dirty(sent_as);
-        // The submission's copies between host copies ([`copy_late`],
-        // [`refresh_late`]).
-        let copies = CARD_COPIES.with(|c| std::mem::take(&mut *c.borrow_mut()));
         if declared.is_empty() && dirty.is_empty() && copies.is_empty() {
             return None;
         }
-        let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
-        let work = work.as_mut()?;
+        let mut work_guard = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let work = work_guard.as_mut()?;
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
@@ -8937,16 +9050,15 @@ impl Host {
             }
         };
         if pre_batch {
-            let dirty_keys: Vec<usize> = dirty.iter().map(|(s, _)| Arc::as_ptr(s) as usize).collect();
-            let copy_keys: Vec<(usize, usize)> = copies
-                .iter()
-                .map(|c| (Arc::as_ptr(&c.src) as usize, Arc::as_ptr(&c.dst) as usize))
-                .collect();
-            let coalesce_dirty_and_copies =
-                !dirty.is_empty() && !copies.is_empty() && !keys_overlap(&dirty_keys, &copy_keys);
+            let coalesce_dirty_and_copies = !dirty.is_empty()
+                && !copies.is_empty()
+                && !keys_overlap(
+                    dirty.iter().map(|(s, _)| Arc::as_ptr(s) as usize),
+                    copies.iter().map(|c| (Arc::as_ptr(&c.src) as usize, Arc::as_ptr(&c.dst) as usize)),
+                );
             if coalesce_dirty_and_copies {
-                let Some((lease, list)) = self.small_list() else {
-                    fail(format_args!("no host list to bring host copies in the card's memory up to date"));
+                let Some((lease, list)) = pre_sync.0[0].take() else {
+                    fail(format_args!("no pre-acquired host list to bring host copies in the card's memory up to date"));
                 };
                 crate::cardzones::layer(&list, true, "layer: card copies brought up to date");
                 record_dirty(&list);
@@ -8968,8 +9080,8 @@ impl Host {
                 keep_small(number, (lease, list), Vec::new());
             } else {
                 if !dirty.is_empty() {
-                    let Some((lease, list)) = self.small_list() else {
-                        fail(format_args!("no host list to bring host copies in the card's memory up to date"));
+                    let Some((lease, list)) = pre_sync.0[0].take() else {
+                        fail(format_args!("no pre-acquired host list to bring host copies in the card's memory up to date"));
                     };
                     crate::cardzones::layer(&list, true, "layer: card copies brought up to date");
                     record_dirty(&list);
@@ -8990,8 +9102,8 @@ impl Host {
                     keep_small(number, (lease, list), Vec::new());
                 }
                 if !copies.is_empty() {
-                    let Some((lease, list)) = self.small_list() else {
-                        fail(format_args!("no host list for copies between host copies on the card"));
+                    let Some((lease, list)) = pre_sync.0[1].take().or_else(|| pre_sync.0[0].take()) else {
+                        fail(format_args!("no pre-acquired host list for copies between host copies on the card"));
                     };
                     crate::cardzones::layer(&list, true, "layer: copies between card copies");
                     record_copies(&list);
@@ -9125,7 +9237,21 @@ impl Host {
             }
         }
         work.taken = at;
-        if plan.ranges.iter().any(|r| r.compared) {
+        work.out += 1;
+        let any_compared = plan.ranges.iter().any(|r| r.compared);
+        if any_compared {
+            let root = work.root.clone();
+            let pso = work.pso.clone();
+            let differs_gpu = unsafe { work.differs.0.GetGPUVirtualAddress() };
+            let inflight_handles = flown.then(|| {
+                work.inflight.as_ref().map(|inf| {
+                    // SAFETY: plain GPU VA queries on live buffers owned by `CARD_WORK`.
+                    let (table_gpu, fetched_gpu) = unsafe {
+                        (inf.table.0.GetGPUVirtualAddress(), inf.fetched.0.GetGPUVirtualAddress())
+                    };
+                    (inf.root.clone(), inf.pso.clone(), table_gpu, fetched_gpu, inf.landed, inf.fetched.2)
+                })
+            }).flatten();
             let record_check = |list: &ID3D12GraphicsCommandList, plan: &mut CardPlan| -> windows::core::Result<ID3D12CommandList> {
                 // SAFETY: `list` is open on a live allocator; buffers and root
                 // signatures stay alive until after submission `number` finishes.
@@ -9141,9 +9267,9 @@ impl Host {
                             }),
                         },
                     }]);
-                    list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    list.SetComputeRootSignature(&root);
+                    list.SetPipelineState(&pso);
+                    list.SetComputeRootUnorderedAccessView(3, differs_gpu);
                     for r in plan.ranges.iter().filter(|r| r.compared) {
                         let Some((_, Some(before), size)) = r.shadow.card_sides() else {
                             continue;
@@ -9159,7 +9285,7 @@ impl Host {
                     // The fetch inside the flight (`inflight_fetch`): behind
                     // every compare of the list, the pieces they flagged go
                     // to slots in the PC's memory.
-                    if flown && let Some(inflight) = &work.inflight {
+                    if let Some((ref inf_root, ref inf_pso, table_gpu, fetched_gpu, landed, fetched_slots)) = inflight_handles {
                         list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -9169,11 +9295,11 @@ impl Host {
                                 }),
                             },
                         }]);
-                        list.SetComputeRootSignature(&inflight.root);
-                        list.SetPipelineState(&inflight.pso);
-                        list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(3, inflight.table.0.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(4, inflight.fetched.0.GetGPUVirtualAddress());
+                        list.SetComputeRootSignature(inf_root);
+                        list.SetPipelineState(inf_pso);
+                        list.SetComputeRootUnorderedAccessView(2, differs_gpu);
+                        list.SetComputeRootUnorderedAccessView(3, table_gpu);
+                        list.SetComputeRootUnorderedAccessView(4, fetched_gpu);
                         let mut every = true;
                         for r in plan.ranges.iter().filter(|r| r.compared) {
                             let Some((_, Some(_), size)) = r.shadow.card_sides() else {
@@ -9182,13 +9308,13 @@ impl Host {
                             };
                             let groups = r.span.pieces.clamp(1, 65535);
                             let constants =
-                                [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, inflight.landed, inflight.fetched.2, groups];
+                                [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, landed, fetched_slots, groups];
                             list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
                             list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                             list.Dispatch(groups, 1, 1);
                         }
                         plan.inflight = every;
-                        plan.inflight_landed = inflight.landed;
+                        plan.inflight_landed = landed;
                     }
                     crate::cardzones::layer_close(list);
                     list.Close()?;
@@ -9196,6 +9322,9 @@ impl Host {
                 }
             };
             if pre_batch {
+                // Release `CARD_WORK` before calling `small_list()` and
+                // recording `check` so no D3D12 reset/creation runs under lock.
+                drop(work_guard);
                 let Some((lease, list)) = self.small_list() else {
                     fail(format_args!("no host list for the compare of host copies in the card's memory"));
                 };
@@ -9223,7 +9352,6 @@ impl Host {
                 plan.lists.push((true, check));
             }
         }
-        work.out += 1;
         Some(plan)
     }
 
@@ -10932,7 +11060,7 @@ impl Host {
             }
         }
         if let Some(batch) = pre.take() {
-            batch.flush(self, this_submission);
+            batch.flush(self, this_submission, hitch_on);
         }
         if crate::heapfeed::take_incomplete() {
             // Staging allocation failed partway and left unflushed writes in
@@ -13594,7 +13722,7 @@ mod sent_once_tests {
 
         let mut kept = false;
         let mut posts_run = 0usize;
-        let err = batch
+        let (err, list, held, post) = batch
             .flush(
                 |_| -> Result<(), &'static str> { Err("DXGI_ERROR_DEVICE_REMOVED") },
                 |_, _| kept = true,
@@ -13603,8 +13731,46 @@ mod sent_once_tests {
             .expect_err("execute error must propagate");
 
         assert_eq!(err, "DXGI_ERROR_DEVICE_REMOVED");
+        assert_eq!(list, 7);
+        assert_eq!(held, [1]);
+        assert_eq!(post, ["mips:set_sent", "tex:set_sent", "tex:finish"]);
         assert!(!kept, "failed command list must never be pooled");
         assert_eq!(posts_run, 0, "post-execute notifications must not fire on error");
+    }
+
+    #[test]
+    fn pre_batch_fail_closed_on_void_execute_then_device_removed() {
+        let mut batch: super::PreSubmitCore<u32, u32, &'static str> = super::PreSubmitCore::default();
+        let _ = batch.open_or_get(|| 11);
+        batch.push_held(55);
+        batch.push_post("mips:drained");
+        batch.push_post("mips:set_sent");
+        batch.push_post("tex:set_sent");
+
+        let mut void_execute_called = false;
+        let mut kept = false;
+        let mut posts_run = 0usize;
+        let ((err, submitted_to_queue), list, held, post) = batch
+            .flush(
+                |_| -> Result<(), (&'static str, bool)> {
+                    // Models D3D12 `ExecuteCommandLists` returning `void`,
+                    // followed by `GetDeviceRemovedReason()` returning `Err`.
+                    void_execute_called = true;
+                    Err(("DXGI_ERROR_DEVICE_HUNG", true))
+                },
+                |_, _| kept = true,
+                |_| posts_run += 1,
+            )
+            .expect_err("device-removed reason after void ExecuteCommandLists must fail closed");
+
+        assert!(void_execute_called);
+        assert!(submitted_to_queue, "caller must know payload was handed to queue so it stays pinned");
+        assert_eq!(err, "DXGI_ERROR_DEVICE_HUNG");
+        assert_eq!(list, 11);
+        assert_eq!(held, [55]);
+        assert_eq!(post, ["mips:drained", "mips:set_sent", "tex:set_sent"]);
+        assert!(!kept, "rejected list must not be pooled");
+        assert_eq!(posts_run, 0, "no readiness/post notifications may fire after device removal");
     }
 
     #[test]
@@ -13624,10 +13790,17 @@ mod sent_once_tests {
 
     #[test]
     fn card_before_keys_overlap_detection() {
-        assert!(!super::keys_overlap(&[], &[(1, 2)]));
-        assert!(!super::keys_overlap(&[1, 2], &[]));
-        assert!(!super::keys_overlap(&[1, 2], &[(3, 4), (5, 6)]));
-        assert!(super::keys_overlap(&[1, 2], &[(2, 4)]));
-        assert!(super::keys_overlap(&[1, 2], &[(3, 1)]));
+        // Inline path (<= 8 dirty keys)
+        assert!(!super::keys_overlap([].into_iter(), [(1, 2)].into_iter()));
+        assert!(!super::keys_overlap([1, 2].into_iter(), [].into_iter()));
+        assert!(!super::keys_overlap([1, 2].into_iter(), [(3, 4), (5, 6)].into_iter()));
+        assert!(super::keys_overlap([1, 2].into_iter(), [(2, 4)].into_iter()));
+        assert!(super::keys_overlap([1, 2].into_iter(), [(3, 1)].into_iter()));
+
+        // FastSet spill path (> 8 dirty keys)
+        let many: Vec<usize> = (1..=16).collect();
+        assert!(!super::keys_overlap(many.iter().copied(), [(17, 18), (19, 20)].into_iter()));
+        assert!(super::keys_overlap(many.iter().copied(), [(17, 16)].into_iter()));
+        assert!(super::keys_overlap(many.iter().copied(), [(9, 100)].into_iter()));
     }
 }
