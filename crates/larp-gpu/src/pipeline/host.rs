@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::sync::{Arc, LazyLock, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock};
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -756,7 +756,7 @@ impl HostPipeline {
                     });
                 }
             }
-            places.extend(super::samplers::places(&host.device, &t.static_samplers));
+            places.extend(super::samplers::places(&t.static_samplers));
             for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),
@@ -1348,7 +1348,149 @@ fn root_signature(
 /// signature is the same. Made once, never changed after, and only read:
 /// D3D12 root signatures are free-threaded immutable objects (as `make`'s
 /// `Pending` relies on), and the binding marks the interface `Send + Sync`.
+#[derive(Clone)]
 struct SharedRoot(ID3D12RootSignature);
+
+/// Result of an in-flight root-signature creation shared with waiting threads.
+enum WaitState<T, E> {
+    Pending,
+    Done(Result<T, E>),
+    Aborted,
+}
+
+/// State of one `(device, serialized_bytes)` slot in [`RootCache`].
+enum RootEntry<T, E> {
+    Ready(T),
+    /// Single-creator reservation: concurrent callers wait on the condvar
+    /// outside the map lock until the creator publishes `Done` or rolls back
+    /// on unwind (`Aborted`).
+    Creating(Arc<(Mutex<WaitState<T, E>>, Condvar)>),
+}
+
+type RootCache<T, E> = RwLock<HashMap<usize, HashMap<Vec<u8>, RootEntry<T, E>>>>;
+
+/// Looks up `(raw, bytes)` in `cache`, serializing cold-miss creation behind a
+/// panic-safe per-key reservation guard so concurrent callers never invoke
+/// `make` simultaneously for the same root signature. `make` runs completely
+/// outside `cache`'s lock, and errors/panics are never cached.
+fn cached_root_with<T: Clone, E: Clone>(
+    cache: &RootCache<T, E>,
+    raw: usize,
+    bytes: &[u8],
+    make: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    let mut make = Some(make);
+    loop {
+        // Fast path: read lock only.
+        if let Some(RootEntry::Ready(root)) =
+            cache.read().unwrap_or_else(|e| e.into_inner()).get(&raw).and_then(|roots| roots.get(bytes))
+        {
+            return Ok(root.clone());
+        }
+
+        // Slow path: reserve creation or attach to an in-flight creator.
+        let waiter = {
+            let mut roots = cache.write().unwrap_or_else(|e| e.into_inner());
+            let device_roots = roots.entry(raw).or_default();
+            match device_roots.get(bytes) {
+                Some(RootEntry::Ready(root)) => return Ok(root.clone()),
+                Some(RootEntry::Creating(waiter)) => Err(Arc::clone(waiter)),
+                None => {
+                    let waiter = Arc::new((Mutex::new(WaitState::Pending), Condvar::new()));
+                    device_roots.insert(bytes.to_vec(), RootEntry::Creating(Arc::clone(&waiter)));
+                    Ok(waiter)
+                }
+            }
+        };
+
+        match waiter {
+            Err(waiter) => {
+                // Wait outside `cache`'s lock until the creator completes or unwinds.
+                let (lock, cv) = &*waiter;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let result = loop {
+                    match &*guard {
+                        WaitState::Pending => guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner()),
+                        WaitState::Done(res) => break Some(res.clone()),
+                        WaitState::Aborted => break None,
+                    }
+                };
+                if let Some(res) = result {
+                    return res;
+                }
+                // Creator panicked and rolled back; retry from the top.
+            }
+            Ok(waiter) => {
+                /// Panic-safe rollback guard: if `make()` unwinds, removes the
+                /// `Creating` reservation and wakes waiting callers to retry.
+                struct Rollback<'a, T, E> {
+                    cache: &'a RootCache<T, E>,
+                    raw: usize,
+                    bytes: Vec<u8>,
+                    waiter: Arc<(Mutex<WaitState<T, E>>, Condvar)>,
+                    active: bool,
+                }
+                impl<T, E> Drop for Rollback<'_, T, E> {
+                    fn drop(&mut self) {
+                        if !self.active {
+                            return;
+                        }
+                        {
+                            let mut roots = self.cache.write().unwrap_or_else(|e| e.into_inner());
+                            if let Some(device_roots) = roots.get_mut(&self.raw)
+                                && matches!(
+                                    device_roots.get(&self.bytes),
+                                    Some(RootEntry::Creating(w)) if Arc::ptr_eq(w, &self.waiter)
+                                )
+                            {
+                                device_roots.remove(&self.bytes);
+                            }
+                        }
+                        let (lock, cv) = &*self.waiter;
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        *guard = WaitState::Aborted;
+                        cv.notify_all();
+                    }
+                }
+
+                let mut rollback = Rollback {
+                    cache,
+                    raw,
+                    bytes: bytes.to_vec(),
+                    waiter: Arc::clone(&waiter),
+                    active: true,
+                };
+                // Made outside the lock: the driver may take a while.
+                let result = (make.take().expect("creator runs once"))();
+                match &result {
+                    Ok(made) => {
+                        let mut roots = cache.write().unwrap_or_else(|e| e.into_inner());
+                        roots.entry(raw).or_default().insert(bytes.to_vec(), RootEntry::Ready(made.clone()));
+                    }
+                    Err(_) => {
+                        let mut roots = cache.write().unwrap_or_else(|e| e.into_inner());
+                        if let Some(device_roots) = roots.get_mut(&raw)
+                            && matches!(
+                                device_roots.get(bytes),
+                                Some(RootEntry::Creating(w)) if Arc::ptr_eq(w, &waiter)
+                            )
+                        {
+                            device_roots.remove(bytes);
+                        }
+                    }
+                }
+                rollback.active = false;
+                {
+                    let (lock, cv) = &*waiter;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = WaitState::Done(result.clone());
+                    cv.notify_all();
+                }
+                return result;
+            }
+        }
+    }
+}
 
 /// The root signature `device` makes of the serialized `bytes`, made once
 /// per device and bytes: many title pipelines translate to the same few
@@ -1366,26 +1508,14 @@ struct SharedRoot(ID3D12RootSignature);
 /// another device that would then be served the first one's root signatures.
 fn cached_root(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<ID3D12RootSignature> {
     use windows::core::Interface;
-    type Roots = HashMap<usize, HashMap<Vec<u8>, SharedRoot>>;
-    static ROOTS: LazyLock<RwLock<Roots>> = LazyLock::new(Default::default);
+    static ROOTS: LazyLock<RootCache<SharedRoot, windows::core::Error>> = LazyLock::new(Default::default);
     let raw = device.as_raw() as usize;
-    if let Some(root) = ROOTS.read().unwrap_or_else(|e| e.into_inner()).get(&raw).and_then(|roots| roots.get(bytes)) {
-        return Ok(root.0.clone());
-    }
-    // Made outside the lock: the driver may take a while.
-    // SAFETY: `bytes` is a whole serialized root signature.
-    let made: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bytes)? };
-    // Another thread may have made the same one meanwhile: every caller
-    // takes the one kept first, and any duplicate is released outside the lock.
-    let (kept, discard) = {
-        let mut roots = ROOTS.write().unwrap_or_else(|e| e.into_inner());
-        match roots.entry(raw).or_default().entry(bytes.to_vec()) {
-            std::collections::hash_map::Entry::Occupied(o) => (o.get().0.clone(), Some(made)),
-            std::collections::hash_map::Entry::Vacant(v) => (v.insert(SharedRoot(made)).0.clone(), None),
-        }
-    };
-    drop(discard);
-    Ok(kept)
+    cached_root_with(&ROOTS, raw, bytes, || {
+        // SAFETY: `bytes` is a whole serialized root signature.
+        let made: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bytes)? };
+        Ok(SharedRoot(made))
+    })
+    .map(|r| r.0)
 }
 
 #[cfg(test)]
@@ -1433,6 +1563,69 @@ mod cache_tests {
             );
         }
         assert!(code_slice(None).is_empty());
+    }
+
+    #[test]
+    fn cached_root_serializes_concurrent_cold_misses_and_rolls_back_on_error_or_panic() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache: Arc<RootCache<u32, &'static str>> = Arc::new(RootCache::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let (cache, calls, entered, release) =
+                (Arc::clone(&cache), Arc::clone(&calls), Arc::clone(&entered), Arc::clone(&release));
+            threads.push(std::thread::spawn(move || {
+                cached_root_with(&cache, 1, b"rs-bytes", || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    {
+                        let mut g = entered.0.lock().unwrap();
+                        *g = true;
+                        entered.1.notify_all();
+                    }
+                    let mut g = release.0.lock().unwrap();
+                    while !*g {
+                        g = release.1.wait(g).unwrap();
+                    }
+                    Ok(42)
+                })
+            }));
+        }
+
+        // Wait until the single creator has entered `make`.
+        {
+            let mut g = entered.0.lock().unwrap();
+            while !*g {
+                g = entered.1.wait(g).unwrap();
+            }
+        }
+        // Let the other 3 threads pile up on the Creating condvar, then release.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "only one creator may run concurrently");
+        {
+            let mut g = release.0.lock().unwrap();
+            *g = true;
+            release.1.notify_all();
+        }
+        for t in threads {
+            assert_eq!(t.join().unwrap(), Ok(42));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "factory must run exactly once");
+
+        // Error is not cached: a subsequent call retries and succeeds.
+        assert_eq!(cached_root_with(&cache, 1, b"fail-once", || Err("boom")), Err("boom"));
+        assert_eq!(cached_root_with(&cache, 1, b"fail-once", || Ok(7)), Ok(7));
+
+        // Panic rolls back reservation: a subsequent call retries and succeeds.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = cached_root_with(&cache, 1, b"panic-once", || -> Result<u32, &'static str> {
+                panic!("factory panic");
+            });
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(cached_root_with(&cache, 1, b"panic-once", || Ok(9)), Ok(9));
     }
 
     /// A serialized root signature with `constants` root constants.

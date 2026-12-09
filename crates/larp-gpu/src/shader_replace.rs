@@ -178,14 +178,15 @@ static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 /// Programs replaced without a translation (an interface from the layout and the file).
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
 
-/// What the folder [`open`] read holds, taken just before [`read`]: its path
-/// and every file of it and of its variant folders, by name and bytes
-/// ([`folder_identity`]).
-static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
+/// The folder path [`open`] loaded from (if opened and not switched off).
+static LOADED_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// What identifies the replacements this run uses, for the pipelines' warm
 /// manifest (`pipeline::manifest`): whether they are switched off, whether
-/// and why the folder was not read, and what it holds ([`READ_IDENTITY`]).
+/// and why the folder was not read, and a digest of the exact loaded
+/// replacements (bytes, views, interfaces, and variants) in sorted order.
+/// Computed from the in-memory loaded map so there is a single disk read pass
+/// and zero TOCTOU between loading and hashing.
 pub(crate) fn identity() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&[u8::from(switched_off())]);
@@ -197,41 +198,74 @@ pub(crate) fn identity() -> [u8; 32] {
             hash.update(b"unread");
             hash.update(why.as_bytes());
         }
-        Some(Ok(_)) => {
+        Some(Ok(files)) => {
             hash.update(b"read");
-            hash.update(READ_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
+            let dir = LOADED_DIR.get().map_or(&[][..], |d| d.as_os_str().as_encoded_bytes());
+            hash.update(&loaded_identity(dir, files));
         }
     }
     *hash.finalize().as_bytes()
 }
 
-/// The folder's path and its files and those of its variant folders
-/// ([`attach_variants`]), each by its path in the folder and its bytes, in
-/// sorted order; a file that does not read counts by its error's kind.
-fn folder_identity(dir: &Path) -> [u8; 32] {
-    let mut hash = blake3::Hasher::new();
-    let mut part = |bytes: &[u8]| {
-        hash.update(&(bytes.len() as u64).to_le_bytes());
-        hash.update(bytes);
-    };
-    part(dir.as_os_str().as_encoded_bytes());
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
-        let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
-        let Ok(entries) = std::fs::read_dir(&at) else {
-            part(format!("{sub}: none").as_bytes());
-            continue;
-        };
-        let mut names: Vec<_> =
-            entries.flatten().filter(|e| e.path().is_file()).map(|e| e.file_name()).collect();
-        names.sort();
-        part(format!("{sub}: {}", names.len()).as_bytes());
-        for name in names {
-            part(name.as_encoded_bytes());
-            match std::fs::read(at.join(&name)) {
-                Ok(bytes) => part(&bytes),
-                Err(e) => part(format!("unreadable: {:?}", e.kind()).as_bytes()),
+fn hash_part(hash: &mut blake3::Hasher, bytes: &[u8]) {
+    hash.update(&(bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
+}
+
+fn hash_file(hash: &mut blake3::Hasher, file: &File) {
+    hash_part(hash, &file.bytes);
+    hash.update(&[u8::from(file.heap)]);
+    hash.update(&(file.views.len() as u64).to_le_bytes());
+    for v in &file.views {
+        hash.update(&[v.k, v.slot, u8::from(v.positions)]);
+        hash.update(&v.dword.to_le_bytes());
+    }
+    match &file.interface {
+        None => {
+            hash.update(&[0]);
+        }
+        Some(iface) => {
+            hash.update(&[1, u8::from(iface.strides), u8::from(iface.group_base.is_some())]);
+            hash.update(&iface.group_base.unwrap_or(0).to_le_bytes());
+            hash.update(&(iface.samplers.len() as u64).to_le_bytes());
+            for (words, cmp) in &iface.samplers {
+                for w in words {
+                    hash.update(&w.to_le_bytes());
+                }
+                hash.update(&[u8::from(*cmp)]);
             }
         }
+    }
+    match &file.wide {
+        None => {
+            hash.update(&[0]);
+        }
+        Some(wide) => {
+            hash.update(&[1]);
+            hash_file(hash, wide);
+        }
+    }
+    match &file.od {
+        None => {
+            hash.update(&[0]);
+        }
+        Some(od) => {
+            hash.update(&[1]);
+            hash_file(hash, od);
+        }
+    }
+}
+
+fn loaded_identity(dir: &[u8], files: &HashMap<(ReplacementHash, &'static str), File>) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash_part(&mut hash, dir);
+    let mut keys: Vec<(ReplacementHash, &'static str)> = files.keys().copied().collect();
+    keys.sort_unstable_by_key(|&(h, stage)| (h.0, stage));
+    hash.update(&(keys.len() as u64).to_le_bytes());
+    for key in keys {
+        hash.update(&key.0.0.to_le_bytes());
+        hash_part(&mut hash, key.1.as_bytes());
+        hash_file(&mut hash, &files[&key]);
     }
     *hash.finalize().as_bytes()
 }
@@ -287,9 +321,9 @@ pub fn open() -> Result<(), String> {
                 return Ok(HashMap::new());
             }
             folder().and_then(|dir| {
-                // Before the files load: an edit while reading changes this, so it fails closed.
-                let _ = READ_IDENTITY.set(folder_identity(&dir));
-                read(&dir).map(compact)
+                let loaded = read(&dir).map(compact)?;
+                let _ = LOADED_DIR.set(dir);
+                Ok(loaded)
             })
         })
         .as_ref()

@@ -188,9 +188,12 @@ impl Pending {
     /// choice is made under the queue's lock, where a first ask queues it
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
-    fn make(&self) {
+    ///
+    /// Returns `true` if a host pipeline was actually produced (compiled or
+    /// loaded), or `false` if it was warm-skipped, left out, or refused.
+    fn make(&self) -> bool {
         if self.made.get().is_some() {
-            return;
+            return self.made.get().is_some_and(Option::is_some);
         }
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
@@ -198,7 +201,7 @@ impl Pending {
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
-            return;
+            return false;
         }
         let host = || match &self.base {
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
@@ -268,13 +271,14 @@ impl Pending {
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
-            return;
+            return false;
         };
-        let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || !self.release_if_unasked(keep_resident);
+        let produced = made.is_some();
+        let compute = produced && self.computes();
+        let keep = !produced || !self.release_if_unasked(keep_resident);
         if keep {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
-            kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            kept.fetch_add(u64::from(produced), Ordering::Relaxed);
             let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
@@ -295,6 +299,7 @@ impl Pending {
                 "pipeline: made after draws or dispatches with it were dropped while it was being made"
             );
         }
+        produced
     }
 
     /// Whether it is a compute pipeline.
@@ -1540,9 +1545,20 @@ impl Queue {
         }
     }
 
-    /// Worker `worker` made what it popped last (or leaves).
-    fn done(&mut self, worker: usize) {
-        self.compiling.retain(|&(w, _)| w != worker);
+    /// Worker `worker` finished what it popped last (or leaves). If `compiled`
+    /// is `false` (warm manifest skip, pass-over, refusal, or panic), releases
+    /// the first-use `started` reservation for any shader this worker claimed
+    /// so a later cold compile of that shader still defers concurrent duplicates.
+    fn done(&mut self, worker: usize, compiled: bool) {
+        self.compiling.retain(|&(w, key)| {
+            if w != worker {
+                return true;
+            }
+            if !compiled {
+                self.started.remove(&key);
+            }
+            false
+        });
     }
 
     /// Queues a pipeline, or puts a queued one among those asked for.
@@ -1562,7 +1578,7 @@ impl Queue {
     }
 
     fn pop(&mut self, worker: usize, allow_queued: bool) -> Option<(Arc<Pending>, bool)> {
-        self.done(worker);
+        self.done(worker, true);
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let (p, urgent) = if let Some(p) = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)
@@ -1705,6 +1721,79 @@ fn worker_stack() -> Option<usize> {
     }
 }
 
+/// Runs one claimed worker job with panic containment and RAII cleanup so an
+/// unwind inside `make_fn` can never leak `BUSY`, `WAITING`, `compiling`,
+/// per-thread `WARMING` state, or leave draw waiters hung on `p.made`.
+fn run_worker_job(worker: usize, p: &Arc<Pending>, make_fn: impl FnOnce(&Pending) -> bool) {
+    run_worker_job_in(&QUEUE, &AVAILABLE, &BUSY, &WAITING, finished, worker, p, make_fn);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_worker_job_in(
+    queue: &Mutex<Queue>,
+    available: &Condvar,
+    busy: &AtomicU64,
+    _waiting: &AtomicU64,
+    on_finish: impl FnOnce(),
+    worker: usize,
+    p: &Arc<Pending>,
+    make_fn: impl FnOnce(&Pending) -> bool,
+) {
+    struct JobGuard<'a, F: FnOnce()> {
+        queue: &'a Mutex<Queue>,
+        available: &'a Condvar,
+        busy: &'a AtomicU64,
+        on_finish: Option<F>,
+        worker: usize,
+        p: &'a Pending,
+        compiled: bool,
+        finished: bool,
+    }
+    impl<F: FnOnce()> Drop for JobGuard<'_, F> {
+        fn drop(&mut self) {
+            forget_described();
+            if !self.finished {
+                let _ = self.p.made.set(None);
+                let (lock, done) = &DONE;
+                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                done.notify_all();
+            }
+            {
+                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                q.done(self.worker, self.compiled);
+                self.busy.fetch_sub(1, Ordering::Relaxed);
+                self.available.notify_all();
+            }
+            if let Some(f) = self.on_finish.take() {
+                f();
+            }
+        }
+    }
+
+    let mut guard = JobGuard {
+        queue,
+        available,
+        busy,
+        on_finish: Some(on_finish),
+        worker,
+        p,
+        compiled: false,
+        finished: false,
+    };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _maker = MakerGuard::new(p);
+        make_fn(p)
+    })) {
+        Ok(compiled) => {
+            guard.compiled = compiled;
+            guard.finished = true;
+        }
+        Err(_) => {
+            tracing::error!(pipeline = %p.key, worker, "host pipeline worker: panic while making pipeline");
+        }
+    }
+}
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
@@ -1731,20 +1820,10 @@ fn workers() -> bool {
                         let asked = Instant::now();
                         let p = next(i, live_cap);
                         let began = Instant::now();
-                        {
-                            let _maker = MakerGuard::new(&p);
-                            p.make();
-                        }
-                        {
-                            let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                            q.done(i);
-                            BUSY.fetch_sub(1, Ordering::Relaxed);
-                            AVAILABLE.notify_one();
-                        }
+                        run_worker_job(i, &p, Pending::make);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-                        finished();
                     }
                 });
             if let Err(e) = spawned {
@@ -1954,5 +2033,117 @@ mod tests {
         let [base, variant] = [a1.stage_keys().collect::<Vec<_>>(), quad.stage_keys().collect::<Vec<_>>()];
         assert_eq!(base[0], variant[0]);
         assert_ne!(base[1], variant[1]);
+    }
+
+    /// A warm manifest skip (or failed compile) must release its first-use
+    /// `started` shader reservation so two later cold variants sharing that
+    /// shader do not compile concurrently.
+    #[test]
+    fn warm_skip_releases_started_reservation_so_later_cold_variants_defer() {
+        let [m1, m2] = ["m1", "m2"].map(|n| test_shader("mesh", n));
+        let [pa, pb, pc, pd] = ["pa", "pb", "pc", "pd"].map(|n| test_shader("pixel", n));
+        let of = |m: &Arc<Shader>, p: &Arc<Shader>| Arc::new(Pending::new(vec![m.clone(), p.clone()], None));
+        let mut queue = Queue::new();
+        let [warm_hit, cold1, cold2, independent] =
+            [of(&m1, &pa), of(&m1, &pb), of(&m1, &pc), of(&m2, &pd)];
+        for p in [&warm_hit, &cold1, &cold2, &independent] {
+            queue.push(p, QUEUED);
+        }
+        // Worker 0 pops warm_hit and finishes with compiled = false (manifest skip).
+        assert_eq!(took(&mut queue, 0), "m1+pa");
+        queue.done(0, false);
+
+        // Worker 0 now pops cold1 (real compile of m1).
+        assert_eq!(took(&mut queue, 0), "m1+pb");
+        // Worker 1 must defer cold2 (which also needs m1) behind independent (m2).
+        assert_eq!(took(&mut queue, 1), "m2+pd");
+        // Once worker 0 finishes compiling cold1, cold2 is popped next.
+        queue.done(0, true);
+        assert_eq!(took(&mut queue, 1), "m1+pc");
+    }
+
+    /// A panic inside a worker job must be contained and clean up `BUSY`,
+    /// `WAITING`, `compiling`, `p.made` (waking waiters), and allow subsequent
+    /// queued jobs to run even when `live_cap` was saturated.
+    #[test]
+    fn worker_job_panic_releases_busy_waiting_compiling_and_unblocks_subsequent_jobs() {
+        let queue = Mutex::new(Queue::new());
+        let available = Condvar::new();
+        let busy = AtomicU64::new(0);
+        let waiting = AtomicU64::new(0);
+
+        let [m1, m2] = ["pm1", "pm2"].map(|n| test_shader("mesh", n));
+        let [pa, pb] = ["ppa", "ppb"].map(|n| test_shader("pixel", n));
+        let p_panic = Arc::new(Pending::new(vec![m1.clone(), pa.clone()], None));
+        let p_next = Arc::new(Pending::new(vec![m2.clone(), pb.clone()], None));
+
+        {
+            let mut q = queue.lock().unwrap();
+            assert_eq!(q.push(&p_panic, QUEUED), Some(true));
+            waiting.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(q.push(&p_next, QUEUED), Some(true));
+            waiting.fetch_add(1, Ordering::Relaxed);
+        }
+
+        // Pop the first job (saturating live_cap = 1).
+        let first = {
+            let mut q = queue.lock().unwrap();
+            let (p, _) = q.pop(0, true).expect("p_panic popped");
+            busy.fetch_add(1, Ordering::Relaxed);
+            p
+        };
+        assert!(Arc::ptr_eq(&first, &p_panic));
+
+        // Inject a panic inside run_worker_job_in.
+        run_worker_job_in(
+            &queue,
+            &available,
+            &busy,
+            &waiting,
+            || {
+                waiting.fetch_sub(1, Ordering::Relaxed);
+            },
+            0,
+            &first,
+            |_| -> bool {
+                let _ = super::super::blobs::unless_on_disk(true, || -> () {
+                    panic!("simulated driver panic");
+                });
+                unreachable!()
+            },
+        );
+
+        // Waiters see terminal None; busy returned to 0; compiling cleared;
+        // WARMING reset; waiting decremented to 1 (only p_next remains).
+        assert!(p_panic.made.get().is_some_and(Option::is_none));
+        assert!(!super::super::blobs::passed_over());
+        assert_eq!(busy.load(Ordering::Relaxed), 0);
+        assert_eq!(waiting.load(Ordering::Relaxed), 1);
+
+        // Subsequent job can pop and complete even under live_cap = 1.
+        let second = {
+            let mut q = queue.lock().unwrap();
+            assert!(q.compiling.is_empty(), "compiling must be cleared after panic");
+            assert!(q.started.is_empty(), "failed/panicked job must release started reservation");
+            let allow_queued = busy.load(Ordering::Relaxed) < 1;
+            let (p, _) = q.pop(0, allow_queued).expect("p_next popped under live_cap = 1");
+            busy.fetch_add(1, Ordering::Relaxed);
+            p
+        };
+        assert!(Arc::ptr_eq(&second, &p_next));
+        run_worker_job_in(
+            &queue,
+            &available,
+            &busy,
+            &waiting,
+            || {
+                waiting.fetch_sub(1, Ordering::Relaxed);
+            },
+            0,
+            &second,
+            |_| true,
+        );
+        assert_eq!(busy.load(Ordering::Relaxed), 0);
+        assert_eq!(waiting.load(Ordering::Relaxed), 0);
     }
 }

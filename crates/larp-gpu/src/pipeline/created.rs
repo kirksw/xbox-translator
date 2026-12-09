@@ -440,6 +440,21 @@ pub(crate) fn seed(read: ListedRead) -> bool {
 }
 
 fn seed_into(disk: &Mutex<Option<Disk>>, dir: &Path, read: ListedRead) -> bool {
+    // Quick non-blocking pre-check before doing any file I/O.
+    {
+        let guard = match disk.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        if guard.is_some() {
+            return false;
+        }
+    }
+    // Prepare the seeded index (including `QUADS_FILE` I/O) outside `DISK`.
+    let Ok(seeded) = Disk::seeded(dir, read) else {
+        return false;
+    };
     let mut guard = match disk.try_lock() {
         Ok(guard) => guard,
         Err(TryLockError::Poisoned(e)) => e.into_inner(),
@@ -448,13 +463,8 @@ fn seed_into(disk: &Mutex<Option<Disk>>, dir: &Path, read: ListedRead) -> bool {
     if guard.is_some() {
         return false;
     }
-    match Disk::seeded(dir, read) {
-        Ok(seeded) => {
-            *guard = Some(seeded);
-            true
-        }
-        Err(_) => false,
-    }
+    *guard = Some(seeded);
+    true
 }
 
 fn open_at(path: &Path, whole: u64) -> io::Result<File> {

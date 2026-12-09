@@ -132,6 +132,7 @@ pub(crate) const REGISTRY: &[FlagSpec] = &[
     FlagSpec { name: "LARP_OPT_FAST_DRAW", default: true, notes: "P13 stand fast-path, single decode, per-bind hoist, PSO-switch root caching" },
     FlagSpec { name: "LARP_SCOPED_COPY_BARRIER", default: false, notes: "opt-in scoped buffer-copy barriers (barriers.rs)" },
     FlagSpec { name: "LARP_HEAP_COALESCE", default: true, notes: "small fed-heap write coalescing (heapfeed.rs)" },
+    FlagSpec { name: "LARP_WARM_MANIFEST", default: true, notes: "warm pipeline manifest skipping unasked graphics/mesh blobs already on disk (0/off/false/no disables, verify checks)" },
 ];
 
 /// Opt-in (`LARP_OPT_ASYNC_WORLD_PSOS=1`, default OFF): skips blocking

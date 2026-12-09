@@ -465,7 +465,14 @@ pub(crate) fn on_disk(name: &str) -> bool {
 /// nothing of it ([`passed_over`]). For a pipeline made at the menu for
 /// its blob alone (`super::make`): at a start after the first, every one.
 pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            WARMING.set((false, false));
+        }
+    }
     WARMING.set((warming, false));
+    let _reset = Reset;
     let made = make();
     let (_, passed) = WARMING.replace((false, false));
     (made, passed)
