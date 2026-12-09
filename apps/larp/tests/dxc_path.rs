@@ -120,3 +120,44 @@ fn the_file_system_answers_for_a_real_folder() {
     assert_eq!(found, Some(tools.join("dxc.exe")));
     assert_eq!(missing, None);
 }
+
+#[test]
+fn switching_to_an_older_compiler_invalidates_stamp() {
+    let root = std::env::temp_dir().join(format!(
+        "larp-dxc-stamp-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after Unix epoch")
+            .as_nanos()
+    ));
+    let (old_dir, new_dir, out_dir) = (root.join("sdk-old"), root.join("sdk-new"), root.join("out"));
+    std::fs::create_dir_all(&old_dir).unwrap();
+    std::fs::create_dir_all(&new_dir).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    // Create the older compiler first, then the newer compiler.
+    let old_dxc = old_dir.join("dxc.exe");
+    let new_dxc = new_dir.join("dxc.exe");
+    std::fs::write(&old_dxc, b"old-dxc").unwrap();
+    std::fs::write(&new_dxc, b"new-dxc-v2").unwrap();
+
+    let old_id = dxc_path::compiler_identity(&old_dxc).expect("old identity");
+    let new_id = dxc_path::compiler_identity(&new_dxc).expect("new identity");
+    assert_ne!(old_id, new_id);
+
+    let stamp = out_dir.join(".dxc-stamp");
+    // Missing stamp must invalidate.
+    assert!(!dxc_path::stamp_matches(&stamp, &new_id));
+    // After a successful build with the newer compiler, the stamp matches it.
+    dxc_path::write_stamp(&stamp, &new_id).expect("write stamp");
+    assert!(dxc_path::stamp_matches(&stamp, &new_id));
+    // Switching back to the older compiler invalidates even though its mtime is older.
+    assert!(!dxc_path::stamp_matches(&stamp, &old_id));
+    // Same path overwritten with different size also invalidates.
+    std::fs::write(&new_dxc, b"new-dxc-v3-larger").unwrap();
+    let updated_id = dxc_path::compiler_identity(&new_dxc).expect("updated identity");
+    assert!(!dxc_path::stamp_matches(&stamp, &updated_id));
+
+    let _ = std::fs::remove_dir_all(&root);
+}

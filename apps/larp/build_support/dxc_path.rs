@@ -50,3 +50,40 @@ pub(crate) fn on_path<'a>(
         .flat_map(|folder| names.iter().map(move |name| folder.join(name)))
         .find(|candidate| is_file(candidate))
 }
+
+/// Stable identity string for a resolved compiler binary: canonical path, file
+/// size, and modification time. Comparing this against a stamp file catches
+/// switching `DXC` / `PATH` to an *older* compiler binary (whose mtime is
+/// earlier than existing `.dxil` outputs).
+#[allow(dead_code)]
+pub(crate) fn compiler_identity(compiler: &Path) -> Option<String> {
+    let meta = std::fs::metadata(compiler).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(compiler).unwrap_or_else(|_| compiler.to_path_buf());
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some(format!(
+        "path={}\nsize={}\nmtime_ns={mtime_ns}\n",
+        canonical.display(),
+        meta.len()
+    ))
+}
+
+/// Whether `stamp_path` exists and records the exact `identity`.
+#[allow(dead_code)]
+pub(crate) fn stamp_matches(stamp_path: &Path, identity: &str) -> bool {
+    std::fs::read_to_string(stamp_path).ok().as_deref() == Some(identity)
+}
+
+/// Atomically writes `identity` to `stamp_path` (write temp + rename).
+#[allow(dead_code)]
+pub(crate) fn write_stamp(stamp_path: &Path, identity: &str) -> std::io::Result<()> {
+    let part = stamp_path.with_extension("part");
+    std::fs::write(&part, identity)?;
+    std::fs::rename(&part, stamp_path)
+}

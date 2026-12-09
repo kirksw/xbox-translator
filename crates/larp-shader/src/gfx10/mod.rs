@@ -96,17 +96,22 @@ impl CodeFeatures {
 pub fn scan_features(code: &[u8]) -> CodeFeatures {
     let mut features = CodeFeatures::default();
     let res = walk_code(code, |inst, flow| {
-        let name = inst.name();
-        if inst.encoding == Encoding::Mimg && name.is_some_and(|n| n.starts_with("image_bvh")) {
+        let Some(name) = inst.name() else {
+            // Recognized encoding with an unknown opcode/mnemonic: fail closed
+            // so we never under-scope a newly added or unrecognized instruction.
+            features = CodeFeatures::ALL;
+            return true;
+        };
+        if inst.encoding == Encoding::Mimg && name.starts_with("image_bvh") {
             features.bvh = true;
         }
-        if name.is_some_and(|n| n == "v_perm_b32" || n.starts_with("v_movrel")) {
+        if name == "v_perm_b32" || name.starts_with("v_movrel") {
             features.perm_or_indexed_vgpr = true;
         }
         // Treat `s_setpc_b64` conservatively: worklist walk order can visit `s_setpc_b64`
         // before its preceding `s_getpc_b64`+add run, whereas `ir::build` resolves `far_jump`
         // over the full sorted decode list and can turn it into a backward loop edge.
-        if name == Some("s_setpc_b64")
+        if name == "s_setpc_b64"
             || matches!(flow, Flow::Jump(target) | Flow::Branch(target) if target <= inst.offset)
         {
             features.backward_branch = true;
@@ -429,6 +434,13 @@ mod tests {
             scan_features(&bvh),
             CodeFeatures { bvh: true, ..CodeFeatures::default() }
         );
+
+        // Aligned instruction with a recognized encoding (VOP1) but unknown opcode (0x7F)
+        // must fail closed to CodeFeatures::ALL.
+        let unknown_op = to_bytes(&[0x7E00_0000 | (0x7F << 9) | 256, 0xBF81_0000]);
+        let decoded = decode(&unknown_op).expect("aligned unknown VOP1 decodes");
+        assert!(decoded[0].name().is_none(), "expected unknown mnemonic for VOP1 0x7F");
+        assert_eq!(scan_features(&unknown_op), CodeFeatures::ALL);
 
         // Malformed/unaligned code fails closed to CodeFeatures::ALL.
         assert_eq!(scan_features(&[0x01, 0x02, 0x03]), CodeFeatures::ALL);

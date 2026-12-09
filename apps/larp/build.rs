@@ -223,7 +223,13 @@ fn replacements() {
     let mut include = None;
     shader_inputs(&shaders, &mut include);
     // The compiler is an input like an include: an output older than the
-    // compiler is rebuilt, so a dxc update does not keep stale DXIL.
+    // compiler is rebuilt, and switching DXC / PATH to a different (even older)
+    // compiler binary invalidates all outputs via `.dxc-stamp`.
+    let compiler_id = dxc_path::compiler_identity(&compiler);
+    let stamp_path = out.join(".dxc-stamp");
+    let compiler_changed = compiler_id
+        .as_deref()
+        .is_some_and(|id| !dxc_path::stamp_matches(&stamp_path, id));
     if compiler.is_file() {
         include = include.max(modified(&compiler));
     }
@@ -281,7 +287,9 @@ fn replacements() {
         for (dir, heap_size, opt_flag) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
-            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+            if !compiler_changed
+                && modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include)
+            {
                 continue;
             }
             jobs.push((path.as_path(), to, profile, heap_size, opt_flag));
@@ -314,4 +322,10 @@ fn replacements() {
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    if compiler_changed
+        && let Some(id) = compiler_id.as_deref()
+        && let Err(e) = dxc_path::write_stamp(&stamp_path, id)
+    {
+        panic!("{}: {e}", stamp_path.display());
+    }
 }

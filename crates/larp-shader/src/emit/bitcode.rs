@@ -481,6 +481,12 @@ impl Module {
         }
     }
 
+    /// Total instructions emitted so far (for unit tests inspecting pre-opt IR).
+    #[cfg(test)]
+    pub(super) fn inst_count(&self) -> usize {
+        self.insts.len()
+    }
+
     /// Each `cbufferLoadLegacy` on `handle`, before any clean-up: its constant row, and the
     /// value added to that row if the row is `row + value` (`None` for a constant row).
     #[cfg(test)]

@@ -96,7 +96,6 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("gfx10/sp3.rs"),
         include_str!("io.rs"),
         include_str!("ir.rs"),
-        include_str!("ir/tests.rs"),
         include_str!("lib.rs"),
         include_str!("native.rs"),
         include_str!("resource.rs"),
@@ -129,6 +128,7 @@ pub fn aux_sources() -> &'static [&'static str] {
         include_str!("emit/host.rs"),
         include_str!("emit/rect.rs"),
         include_str!("emit/validator.rs"),
+        include_str!("ir/tests.rs"),
     ]
 }
 

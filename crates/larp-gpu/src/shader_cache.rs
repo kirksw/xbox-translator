@@ -505,7 +505,20 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
         }
     };
 
-    let build_digest = [0xAAu8; 32];
+    // Compute a build digest over core sources only (mirroring `build()`): aux sources
+    // (such as `ir/tests.rs` and `emit/buffer_tests.rs`) are never hashed into it.
+    let hash_sources = |extra_core: Option<&str>| -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        for s in larp_shader::sources().iter().copied().chain(extra_core) {
+            h.update(&(s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        }
+        *h.finalize().as_bytes()
+    };
+    let build_digest = hash_sources(None);
+    for aux in larp_shader::aux_sources() {
+        assert!(!larp_shader::sources().contains(aux), "aux source must stay out of core sources()");
+    }
     let containers: [&[u8]; 4] = [
         b"bucket-rayquery",
         b"bucket-alike",
@@ -514,11 +527,11 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
     ];
     let base_rules: [[u8; 32]; 4] = [[1u8; 32], [2u8; 32], [3u8; 32], [0u8; 32]];
 
-    let run_pass = |rules: &[[u8; 32]; 4]| -> usize {
+    let run_pass = |digest: &[u8; 32], rules: &[[u8; 32]; 4]| -> usize {
         let misses = AtomicUsize::new(0);
         for (i, &c) in containers.iter().enumerate() {
             let tag = i as u8;
-            let got = cached(&cache, "shader.dxil", &build_digest, true, false, &rules[i], c, |_| {
+            let got = cached(&cache, "shader.dxil", digest, true, false, &rules[i], c, |_| {
                 misses.fetch_add(1, Ordering::Relaxed);
                 Ok(stub(tag))
             })
@@ -529,20 +542,24 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
     };
 
     // Cold pass: all 4 entries miss.
-    assert_eq!(run_pass(&base_rules), 4);
+    assert_eq!(run_pass(&build_digest, &base_rules), 4);
     // Warm pass: all 4 hit on disk.
-    assert_eq!(run_pass(&base_rules), 0);
+    assert_eq!(run_pass(&build_digest, &base_rules), 0);
 
     // Independent change in each scoped bucket invalidates only that 1 entry; 3 remain warm.
     for bucket in 0..3 {
         let mut mutated = base_rules;
         mutated[bucket][0] ^= 0xFF;
-        assert_eq!(run_pass(&mutated), 1, "bucket {bucket} flip must miss exactly 1 entry");
+        assert_eq!(run_pass(&build_digest, &mutated), 1, "bucket {bucket} flip must miss exactly 1 entry");
         // Immediate replay with the mutated rules is 100% warm again.
-        assert_eq!(run_pass(&mutated), 0);
+        assert_eq!(run_pass(&build_digest, &mutated), 0);
     }
 
-    // Aux-only edit leaves both `build_digest` and `rules` unchanged: 0 misses.
-    assert_eq!(run_pass(&base_rules), 0);
+    // Aux-only edit leaves `build_digest` and `rules` unchanged (0 misses), whereas
+    // a core source edit changes `build_digest` and misses all 4 entries.
+    assert_eq!(run_pass(&build_digest, &base_rules), 0);
+    let mutated_core_digest = hash_sources(Some("// core source edit"));
+    assert_ne!(mutated_core_digest, build_digest);
+    assert_eq!(run_pass(&mutated_core_digest, &base_rules), 4);
     std::fs::remove_dir_all(dir).expect("remove test scoped cache");
 }

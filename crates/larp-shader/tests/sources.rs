@@ -38,6 +38,7 @@ const AUX: &[&str] = &[
     "emit/host.rs",
     "emit/rect.rs",
     "emit/validator.rs",
+    "ir/tests.rs",
 ];
 
 #[test]

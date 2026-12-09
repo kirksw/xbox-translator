@@ -70,6 +70,9 @@ pub(crate) struct Lowered {
     /// (constant row, the value added to it if any; see `bitcode::Module::cbuffer_rows`).
     #[cfg(test)]
     pub(super) user_rows: Vec<(i64, Option<V>)>,
+    /// For tests: total bitcode instructions before `opt` runs.
+    #[cfg(test)]
+    pub(super) pre_opt_insts: usize,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -2496,9 +2499,14 @@ pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
     if is_nvidia { raw_bits & 0b111 } else { 0 }
 }
 
-/// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
-/// bit 2: med3 clamp). Opt-in on NVIDIA via `LARP_HOST_FLOAT=1` (or bitmask `2..7`);
-/// defaults to `0` (off) so existing shader caches and default lowering stay unchanged.
+/// Bitmask of enabled host float fast-paths (bit 0: native `FMax`/`FMin`
+/// without explicit `-0.0`/`+0.0` signed-zero ordering repair, bit 1:
+/// `legacy_mul` normal non-zero constant shortcut, bit 2: `med3` clamp for two
+/// non-NaN constants). Opt-in on NVIDIA via `LARP_HOST_FLOAT=1` (or bitmask
+/// `2..=7`); defaults to `0` (off) so default lowering is unchanged. Note that
+/// the raw `LARP_HOST_FLOAT` env value also enters `larp_shader::SWITCHES`, so
+/// unset vs `0` vs `1` produce distinct shader-cache keys even on non-NVIDIA
+/// GPUs where the effective bitmask is always `0`.
 pub fn host_float_bits() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
@@ -4137,6 +4145,8 @@ impl<'a> Lower<'a> {
         let wave_size = self.s.wave_size;
         #[cfg(test)]
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
+        #[cfg(test)]
+        let pre_opt_insts = self.s.m.inst_count();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -4144,6 +4154,8 @@ impl<'a> Lower<'a> {
         Ok(Lowered {
             #[cfg(test)]
             user_rows,
+            #[cfg(test)]
+            pre_opt_insts,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -5363,7 +5375,8 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
-        // NVIDIA native FMax/FMin (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4).
+        // Opt-in NVIDIA native FMax/FMin (#484): intentionally omits the
+        // explicit `-0.0` vs `+0.0` signed-zero ordering repair below.
         if host_float_bits() & 1 != 0 {
             return r;
         }
@@ -13124,5 +13137,145 @@ mod user_zero_tests {
         }
         let _guard = ResetFloatBits(super::set_test_host_float_bits(Some(0b101)));
         assert_eq!(super::host_float_bits(), 0b101);
+    }
+
+    /// Lowers a minimal compute shader reading `s0..s2` into `v1..v3`, running `body`,
+    /// and storing `v0` to a UAV, returning `(dxil, pre_opt_insts, recorded_dx_ops)`.
+    fn lower_float_cs(bits: u32, body: &[u32]) -> (Vec<u8>, usize, Vec<String>) {
+        use crate::native::{ComputeIo, ResourceType, UsedResource};
+        // s_mov_b32 s5, 0x80; s_load_dwordx4 s[8:11], s[4:5], 0x0
+        let mut words = vec![
+            0xBE80_0000u32 | (5 << 16) | (0x03 << 8) | 0x80,
+            (0x3D << 26) | (0x02 << 18) | (8 << 6) | (4 >> 1),
+            125 << 25,
+        ];
+        for i in 0..3u8 {
+            words.push(vop1(0x001, i + 1, u16::from(i)));
+        }
+        words.extend_from_slice(body);
+        // buffer_store_dword v0, off, s[8:11], 0; s_endpgm
+        words.extend_from_slice(&[
+            (0x38 << 26) | (0x1C << 18),
+            (0x80 << 24) | ((8 >> 2) << 16),
+            0xBF81_0000,
+        ]);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [1, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        struct ResetFloatBits(Option<u32>);
+        impl Drop for ResetFloatBits {
+            fn drop(&mut self) {
+                super::set_test_host_float_bits(self.0);
+            }
+        }
+        let _guard = ResetFloatBits(super::set_test_host_float_bits(Some(bits)));
+        let (lowered, ops) = crate::emit::shader::recording(|| {
+            super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower")
+        });
+        (lowered.dxil, lowered.pre_opt_insts, ops)
+    }
+
+    #[test]
+    fn host_float_bits_isolate_bit0_bit1_and_bit2_lowering() {
+        const fn vop2(op: u32, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
+            (op << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | (src0 as u32 & 0x1FF)
+        }
+        const fn vop3_med3(vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+            [
+                (0x35 << 26) | (0x157 << 16) | (vdst as u32),
+                ((src2 as u32) << 18) | ((src1 as u32) << 9) | (src0 as u32),
+            ]
+        }
+
+        // Bit 0: v_max_f32 v0, v1, v2 (VOP2 op 0x10) skips signed-zero repair when bit 0 is set.
+        let max_body = [vop2(0x10, 0, 2, 256 + 1)];
+        let (max_base, max_n_base, max_ops_base) = lower_float_cs(0, &max_body);
+        let (max_bit0, max_n_bit0, max_ops_bit0) = lower_float_cs(0b001, &max_body);
+        let (max_other, max_n_other, _) = lower_float_cs(0b110, &max_body);
+        assert_eq!((max_other, max_n_other), (max_base.clone(), max_n_base), "bits 1|2 must not alter v_max_f32");
+        assert!(max_bit0.len() < max_base.len() && max_n_bit0 < max_n_base, "bit 0 should omit signed-zero repair");
+        assert!(max_ops_bit0.iter().any(|o| o == "binary.f32"), "{max_ops_bit0:?}");
+        assert_eq!(
+            max_ops_bit0.iter().filter(|o| o.as_str() == "binary.f32").count(),
+            max_ops_base.iter().filter(|o| o.as_str() == "binary.f32").count()
+        );
+
+        // Bit 1: v_mul_legacy_f32 v0, 2.0 (inline const 244), v1 (VOP2 op 0x07) omits the
+        // constant's zero check and OR (2 fewer pre-opt instructions) when bit 1 is set.
+        let leg_const_body = [vop2(0x07, 0, 1, 244)];
+        let (leg_base, leg_n_base, _) = lower_float_cs(0, &leg_const_body);
+        let (leg_bit1, leg_n_bit1, _) = lower_float_cs(0b010, &leg_const_body);
+        let (leg_other, leg_n_other, _) = lower_float_cs(0b101, &leg_const_body);
+        assert_eq!((leg_other, leg_n_other), (leg_base.clone(), leg_n_base), "bits 0|2 must not alter v_mul_legacy_f32");
+        assert!(leg_n_bit1 < leg_n_base, "bit 1 must omit constant zero check ({leg_n_bit1} vs {leg_n_base})");
+        assert!(leg_bit1.len() <= leg_base.len(), "bit 1 constant shortcut must not bloat DXIL");
+        // Subnormal constant must NOT take the normal-constant shortcut.
+        let leg_sub_body = [vop2(0x07, 0, 1, 0xFF), 0x0000_0001];
+        assert_eq!(lower_float_cs(0b010, &leg_sub_body).1, lower_float_cs(0, &leg_sub_body).1);
+        // Two dynamic operands: bit 1 falls through to baseline.
+        let leg_dyn_body = [vop2(0x07, 0, 2, 256 + 1)];
+        assert_eq!(lower_float_cs(0b010, &leg_dyn_body).1, lower_float_cs(0, &leg_dyn_body).1);
+
+        // Bit 2: v_med3_f32 v0, v1, 0.0 (128), 1.0 (242) -> 2-op FMax+FMin clamp.
+        let med_const_body = vop3_med3(0, 256 + 1, 128, 242);
+        let (med_base, med_n_base, med_ops_base) = lower_float_cs(0, &med_const_body);
+        let (med_bit2, med_n_bit2, med_ops_bit2) = lower_float_cs(0b100, &med_const_body);
+        let (med_other, med_n_other, _) = lower_float_cs(0b011, &med_const_body);
+        assert_eq!((med_other, med_n_other), (med_base.clone(), med_n_base), "bits 0|1 must not alter v_med3_f32");
+        assert!(med_bit2.len() < med_base.len() && med_n_bit2 < med_n_base, "bit 2 should emit 2-op clamp");
+        assert_eq!(med_ops_bit2.iter().filter(|o| o.as_str() == "binary.f32").count(), 2);
+        assert_eq!(med_ops_base.iter().filter(|o| o.as_str() == "binary.f32").count(), 5);
+        // NaN bound: v_mov_b32 v4, 0x7fc00000; v_med3_f32 v0, v1, v4, 1.0 must fall back.
+        let med_nan_body = [vop1(0x01, 4, 0xFF), 0x7FC0_0000, vop3_med3(0, 256 + 1, 256 + 4, 242)[0], vop3_med3(0, 256 + 1, 256 + 4, 242)[1]];
+        assert_eq!(lower_float_cs(0b100, &med_nan_body).0, lower_float_cs(0, &med_nan_body).0);
+        assert_eq!(lower_float_cs(0b100, &med_nan_body).1, lower_float_cs(0, &med_nan_body).1);
     }
 }

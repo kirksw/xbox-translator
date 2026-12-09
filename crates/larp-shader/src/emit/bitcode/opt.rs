@@ -3079,9 +3079,13 @@ impl Module {
     /// trampolines into phi-free targets, and coalescing single-predecessor
     /// unconditional chains (`a: Br(b)` into `a`).
     fn simplify_cfg(&mut self, reached: Option<Vec<bool>>) -> bool {
+        self.simplify_cfg_inner(reached).0
+    }
+
+    fn simplify_cfg_inner(&mut self, reached: Option<Vec<bool>>) -> (bool, usize) {
         let n = self.blocks.len();
         if n <= 1 {
-            return false;
+            return (false, 0);
         }
         let mut reached = reached.unwrap_or_else(|| self.reached());
         let mut pred_count = vec![0usize; n];
@@ -3101,8 +3105,10 @@ impl Module {
         let mut phi_gen = 0u32;
         let mut any_changed = false;
         let mut any_phi_replaced = false;
+        let mut rounds = 0usize;
 
         loop {
+            rounds += 1;
             let mut round = false;
 
             // 1. Fold `CondBr(_, t, t)` -> `Br(t)` when every phi in `t`
@@ -3313,7 +3319,11 @@ impl Module {
                 }
             }
 
-            let can_single_thread = |arm: usize, target: usize, pred_count: &[usize]| -> bool {
+            let can_single_thread = |arm: usize,
+                                     target: usize,
+                                     pred_count: &[usize],
+                                     thread_next: &[Option<usize>]|
+             -> bool {
                 if arm == target || !reached[target] || pred_count[target] != 1 {
                     return false;
                 }
@@ -3333,7 +3343,47 @@ impl Module {
             };
 
             // Phase 3A: rewrite non-trampoline predecessors first so trampolines keep
-            // stable terminators until Phase 3B reaps dead ones.
+            // stable terminators until Phase 3B reaps dead ones. Also propagate any
+            // newly-folded empty phi-free dead diamonds backward via a predecessor
+            // worklist so nested dead diamonds collapse in O(N) total visits.
+            let mut preds: Vec<Vec<usize>> = Vec::new();
+            let mut diamond_wl: Vec<usize> = Vec::new();
+            let newly_trampolined = |p: usize,
+                                         ta: usize,
+                                         blocks: &[super::Block],
+                                         reached: &[bool],
+                                         thread_next: &mut [Option<usize>],
+                                         dest: &mut [usize],
+                                         preds: &mut Vec<Vec<usize>>,
+                                         diamond_wl: &mut Vec<usize>| {
+                if p != 0
+                    && ta != 0
+                    && ta != p
+                    && blocks[p].phis.is_empty()
+                    && blocks[p].body.is_empty()
+                    && blocks[ta].phis.is_empty()
+                    && thread_next[p].is_none()
+                {
+                    let final_t = dest[ta];
+                    thread_next[p] = Some(ta);
+                    dest[p] = final_t;
+                    if preds.is_empty() {
+                        preds.resize_with(n, Vec::new);
+                        for (src, blk) in blocks.iter().enumerate() {
+                            if !reached[src] {
+                                continue;
+                            }
+                            let succs = successors(blk.term);
+                            for (idx, &s) in succs.iter().enumerate() {
+                                if !succs[..idx].contains(&s) {
+                                    preds[s].push(src);
+                                }
+                            }
+                        }
+                    }
+                    diamond_wl.extend(preds[p].iter().copied());
+                }
+            };
             for p in 0..n {
                 if !reached[p] || thread_next[p].is_some() {
                     continue;
@@ -3358,17 +3408,27 @@ impl Module {
                             pred_count[ta] += 1;
                             round = true;
                             any_changed = true;
+                            newly_trampolined(
+                                p,
+                                ta,
+                                &self.blocks,
+                                &reached,
+                                &mut thread_next,
+                                &mut dest,
+                                &mut preds,
+                                &mut diamond_wl,
+                            );
                         } else if ta != tb {
                             let mut na = a;
                             let mut nb = b;
                             let mut term_changed = false;
-                            if a != ta && can_single_thread(a, ta, &pred_count) {
+                            if a != ta && can_single_thread(a, ta, &pred_count, &thread_next) {
                                 na = ta;
                                 pred_count[a] -= 1;
                                 pred_count[ta] += 1;
                                 term_changed = true;
                             }
-                            if b != tb && can_single_thread(b, tb, &pred_count) {
+                            if b != tb && can_single_thread(b, tb, &pred_count, &thread_next) {
                                 nb = tb;
                                 pred_count[b] -= 1;
                                 pred_count[tb] += 1;
@@ -3382,6 +3442,32 @@ impl Module {
                         }
                     }
                     _ => {}
+                }
+            }
+            while let Some(q) = diamond_wl.pop() {
+                if !reached[q] || thread_next[q].is_some() {
+                    continue;
+                }
+                if let Some(Term::CondBr(_, a, b)) = self.blocks[q].term {
+                    let (ta, tb) = (dest[a], dest[b]);
+                    if ta == tb && self.blocks[ta].phis.is_empty() {
+                        self.blocks[q].term = Some(Term::Br(ta));
+                        pred_count[a] -= 1;
+                        pred_count[b] -= 1;
+                        pred_count[ta] += 1;
+                        round = true;
+                        any_changed = true;
+                        newly_trampolined(
+                            q,
+                            ta,
+                            &self.blocks,
+                            &reached,
+                            &mut thread_next,
+                            &mut dest,
+                            &mut preds,
+                            &mut diamond_wl,
+                        );
+                    }
                 }
             }
 
@@ -3479,7 +3565,7 @@ impl Module {
             }
         }
 
-        any_changed
+        (any_changed, rounds)
     }
 
     /// Whether instruction `i` must stay whatever reads it.
@@ -6032,5 +6118,40 @@ mod cfg_phi_tests {
             }
         }
         k.m.write();
+    }
+
+    #[test]
+    fn simplify_cfg_collapses_nested_dead_diamonds_in_linear_rounds() {
+        // Build N=200 nested empty dead diamonds:
+        //   entry: CondBr(c, d[0], exit)
+        //   d[i]:  CondBr(c, d[i+1], exit)  for i < N-1
+        //   d[N-1]: CondBr(c, exit, exit)
+        //   exit:  Ret
+        // Without reverse-predecessor worklist propagation in Phase 3, this takes
+        // Θ(N) outer rounds (Θ(N^2) total work); with it, all 200 levels collapse
+        // in bounded rounds (<= 3).
+        const N: usize = 200;
+        let mut k = kit();
+        let k0 = k.m.i32(0);
+        let cond_val = k.m.call(k.b, k.reads, vec![k0]);
+        let cond = k.m.cmp(k.b, pred::NE, cond_val, k0);
+        let diamonds: Vec<usize> = (0..N).map(|_| k.m.new_block()).collect();
+        let exit = k.m.new_block();
+        k.m.terminate(k.b, Term::CondBr(cond, diamonds[0], exit));
+        for i in 0..(N - 1) {
+            k.m.terminate(diamonds[i], Term::CondBr(cond, diamonds[i + 1], exit));
+        }
+        k.m.terminate(diamonds[N - 1], Term::CondBr(cond, exit, exit));
+        k.m.terminate(exit, Term::Ret);
+
+        let (changed, rounds) = k.m.simplify_cfg_inner(None);
+        assert!(changed);
+        assert!(
+            rounds <= 3,
+            "nested N={N} dead diamonds should collapse in <= 3 rounds, took {rounds}"
+        );
+        assert!(matches!(k.m.blocks[k.b].term, Some(Term::Ret)));
+        let reached = k.m.reached();
+        assert_eq!(reached.iter().filter(|&&r| r).count(), 1);
     }
 }
