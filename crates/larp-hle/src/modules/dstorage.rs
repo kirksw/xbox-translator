@@ -1056,6 +1056,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
                     .spawn(move || {
+                        super::placement::background_thread();
                         // Set before any work: the worker takes the priority
                         // the switch names for the whole of its life.
                         #[cfg(windows)]

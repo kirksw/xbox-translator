@@ -120,6 +120,7 @@ fn reset_allocator(pooled: &Pooled) {
 }
 
 fn reset_worker() {
+    crate::host::background_thread();
     loop {
         let pooled = {
             let mut queue = NEEDS_RESET.0.lock().unwrap_or_else(|e| e.into_inner());

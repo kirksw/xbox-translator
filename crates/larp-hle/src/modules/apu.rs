@@ -234,6 +234,7 @@ fn worker_count(streams: usize) -> usize {
 }
 
 fn apu_worker(inner: Arc<Inner>) {
+    super::placement::background_thread();
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::{

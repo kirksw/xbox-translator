@@ -268,15 +268,71 @@ fn mode() -> Mode {
     })
 }
 
+/// Parses `LARP_BG_ISOLATE`: `1`/`on`/`true`/`yes` enables background worker
+/// isolation; unset, empty, or `0`/`off`/`false`/`no` disables it (trimmed,
+/// ASCII case-insensitive). Unrecognized values warn and fall back to `false`.
+fn parse_bg_isolate(value: Option<&str>) -> bool {
+    let Some(raw) = value else { return false };
+    let v = raw.trim();
+    if v.is_empty()
+        || v == "0"
+        || v.eq_ignore_ascii_case("off")
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("no")
+    {
+        false
+    } else if v == "1"
+        || v.eq_ignore_ascii_case("on")
+        || v.eq_ignore_ascii_case("true")
+        || v.eq_ignore_ascii_case("yes")
+    {
+        true
+    } else {
+        tracing::warn!(
+            value = raw,
+            "thread placement: LARP_BG_ISOLATE={raw:?} is not a recognized switch \
+             (use 1/on/true/yes or 0/off/false/no); defaulting to off"
+        );
+        false
+    }
+}
+
+/// Whether `LARP_BG_ISOLATE` is enabled (opt-in, default `false`, cached once
+/// at startup).
+pub fn bg_isolate_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_bg_isolate(std::env::var("LARP_BG_ISOLATE").ok().as_deref()))
+}
+
 /// Reads the mode and, in [`Mode::Fast`], which processors threads are
-/// bound to, and has the layer's frame threads bound as they start. Called
-/// once, before any title code runs.
+/// bound to, and has the layer's frame threads (and, when `LARP_BG_ISOLATE`
+/// is active, background workers) bound as they start. Called once, before
+/// any title code runs.
 pub fn start() {
-    if bound_to().is_some() {
+    if let Some(m) = masks() {
         larp_gpu::on_frame_thread(frame_thread);
+        if m.bg.is_some() {
+            larp_gpu::on_background_thread(background_thread);
+        }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
     }
+}
+
+/// Resolved affinity masks in [`Mode::Fast`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Masks {
+    /// Host's better cores (P-cores or primary CCD), within the process mask.
+    better: usize,
+    /// Non-better cores (`allowed & !better`) for background workers when
+    /// `LARP_BG_ISOLATE` is enabled and non-empty; `None` otherwise.
+    bg: Option<usize>,
+}
+
+/// The resolved [`Masks`] in [`Mode::Fast`], or `None` when nothing is bound.
+fn masks() -> Option<Masks> {
+    static MASKS: OnceLock<Option<Masks>> = OnceLock::new();
+    *MASKS.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
 }
 
 /// The processors the title's threads and the layer's frame threads are
@@ -284,8 +340,13 @@ pub fn start() {
 /// within the process's processors, where they are fewer than those;
 /// otherwise none, and nothing is bound.
 fn bound_to() -> Option<usize> {
-    static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+    masks().map(|m| m.better)
+}
+
+/// The processors background workers are bound to (`allowed & !better`) when
+/// [`Mode::Fast`] is active and `LARP_BG_ISOLATE` is enabled; `None` otherwise.
+fn bg_to() -> Option<usize> {
+    masks().and_then(|m| m.bg)
 }
 
 /// Minimum logical P-core threads required for automatic affinity pinning.
@@ -301,7 +362,30 @@ fn should_bind_better(wanted: u64, allowed: u64, explicit_fast: bool) -> bool {
     explicit_fast || wanted.count_ones() >= AUTO_BIND_MIN_LOGICAL_CPUS
 }
 
-fn chosen() -> Option<usize> {
+/// Computes the `(better, bg)` placement masks for [`Mode::Fast`].
+///
+/// Returns `None` when better-core binding is inactive (uniform CPU,
+/// restricted process mask where `better & allowed` is empty or equals
+/// `allowed`, or fewer than [`AUTO_BIND_MIN_LOGICAL_CPUS`] better logical
+/// CPUs without explicit `LARP_CORES=fast`). When active, `bg` is
+/// `Some(allowed & !wanted)` iff `bg_isolate` is `true` and the remainder
+/// is non-zero.
+fn compute_masks(
+    better: u64,
+    allowed: u64,
+    explicit_fast: bool,
+    bg_isolate: bool,
+) -> Option<(u64, Option<u64>)> {
+    let wanted = better & allowed;
+    if !should_bind_better(wanted, allowed, explicit_fast) {
+        return None;
+    }
+    let bg_mask = allowed & !wanted;
+    let bg = (bg_isolate && bg_mask != 0).then_some(bg_mask);
+    Some((wanted, bg))
+}
+
+fn chosen() -> Option<Masks> {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
     let (mut allowed, mut system) = (0usize, 0usize);
@@ -324,22 +408,38 @@ fn chosen() -> Option<usize> {
     }
     let explicit_fast = std::env::var("LARP_CORES")
         .is_ok_and(|v| v.trim().eq_ignore_ascii_case("fast"));
-    if !should_bind_better(wanted, allowed as u64, explicit_fast) {
+    let bg_enabled = bg_isolate_enabled();
+    let Some((wanted, bg)) = compute_masks(better, allowed as u64, explicit_fast, bg_enabled) else {
         tracing::info!(
             better = listed(wanted),
             free = listed(allowed as u64),
             "thread placement: fewer than 10 better logical CPUs (e.g. 4P-core hybrid); leaving threads free across all processors (set LARP_CORES=fast to force pinning)"
         );
         return None;
+    };
+    let bg_label = bg.map_or_else(|| "off".to_owned(), listed);
+    if bg.is_some() {
+        tracing::info!(
+            bound = listed(wanted),
+            bg = bg_label,
+            free = listed(allowed as u64),
+            "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
+             as each starts; background workers are isolated to the remaining cores (LARP_BG_ISOLATE=1)"
+        );
+    } else {
+        tracing::info!(
+            bound = listed(wanted),
+            bg = bg_label,
+            free = listed(allowed as u64),
+            "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
+             as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
+             libraries' threads) runs on all of the process's processors"
+        );
     }
-    tracing::info!(
-        bound = listed(wanted),
-        free = listed(allowed as u64),
-        "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
-         as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
-         libraries' threads) runs on all of the process's processors"
-    );
-    Some(wanted as usize)
+    Some(Masks {
+        better: wanted as usize,
+        bg: bg.map(|m| m as usize),
+    })
 }
 
 /// Whose a bound thread is.
@@ -347,26 +447,34 @@ fn chosen() -> Option<usize> {
 enum Side {
     Title,
     Layer,
+    Background,
 }
 
-/// Threads bound so far: the title's, the layer's frame threads; and binds
-/// the host refused.
-static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Threads bound so far: the title's, the layer's frame threads, background
+/// workers; and binds the host refused.
+static BOUND_THREADS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const REFUSED_SLOT: usize = 3;
 
-/// Binds `thread` to [`bound_to`]'s processors, if any.
-fn bind(thread: *mut c_void, side: Side) {
-    let Some(mask) = bound_to() else { return };
+/// Binds `thread` to `mask`, accounting for `side` (or refusal).
+fn bind_mask(thread: *mut c_void, mask: usize, side: Side) {
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
-        if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
+        let error = std::io::Error::last_os_error();
+        if BOUND_THREADS[REFUSED_SLOT].fetch_add(1, Relaxed) == 0 {
             tracing::warn!(
-                error = %std::io::Error::last_os_error(),
+                error = %error,
                 "thread placement: the host refused to bind a thread; it runs on all of the process's processors"
             );
         }
         return;
     }
     BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
+}
+
+/// Binds `thread` to [`bound_to`]'s processors, if any.
+fn bind(thread: *mut c_void, side: Side) {
+    let Some(mask) = bound_to() else { return };
+    bind_mask(thread, mask, side);
 }
 
 fn current_thread() -> *mut c_void {
@@ -385,22 +493,31 @@ fn frame_thread() {
     bind(current_thread(), Side::Layer);
 }
 
+/// Binds the calling background worker thread to the non-better cores
+/// (`allowed & !better`, e.g. Intel E-cores or AMD secondary CCD) when
+/// `LARP_BG_ISOLATE` is enabled and non-empty; otherwise a no-op.
+pub fn background_thread() {
+    let Some(mask) = bg_to() else { return };
+    bind_mask(current_thread(), mask, Side::Background);
+}
+
 /// The report's line, when threads were bound since the last one.
 #[cfg(feature = "diagnostics")]
 fn report() {
-    static SAID: Mutex<[u64; 3]> = Mutex::new([0; 3]);
-    let now: [u64; 3] = std::array::from_fn(|i| BOUND_THREADS[i].load(Relaxed));
+    static SAID: Mutex<[u64; 4]> = Mutex::new([0; 4]);
+    let now: [u64; 4] = std::array::from_fn(|i| BOUND_THREADS[i].load(Relaxed));
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if *said == now {
         return;
     }
     *said = now;
     tracing::debug!(
-        "thread placement: bound to the better cores so far: {} title threads, {} of the layer's frame threads; \
-         {} binds refused",
-        now[0],
-        now[1],
-        now[2]
+        "thread placement: bound so far: {} title threads, {} of the layer's frame threads, \
+         {} background workers; {} binds refused",
+        now[Side::Title as usize],
+        now[Side::Layer as usize],
+        now[Side::Background as usize],
+        now[REFUSED_SLOT]
     );
 }
 
@@ -708,5 +825,77 @@ mod hybrid_cutoff_tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX, u64::MAX), 0);
+    }
+
+    #[test]
+    fn bg_mask_hybrid_8p_4e_isolates_ecores() {
+        // i7-12700K: 8P (cores 0-15) + 4E (cores 16-19).
+        let better = 0x0000_FFFFu64;
+        let allowed = 0x000F_FFFFu64;
+        assert_eq!(
+            compute_masks(better, allowed, false, true),
+            Some((0x0000_FFFF, Some(0x000F_0000)))
+        );
+        assert_eq!(listed(0x000F_0000), "16-19");
+    }
+
+    #[test]
+    fn bg_mask_dual_ccd_9950x3d2_isolates_secondary_ccd() {
+        // Dual-CCD Ryzen 9 9950X3D2: CCD0 (0-15) + CCD1 (16-31).
+        let better = 0x0000_FFFFu64;
+        let allowed = 0xFFFF_FFFFu64;
+        assert_eq!(
+            compute_masks(better, allowed, false, true),
+            Some((0x0000_FFFF, Some(0xFFFF_0000)))
+        );
+        assert_eq!(listed(0xFFFF_0000), "16-31");
+    }
+
+    #[test]
+    fn bg_mask_uniform_cpu_is_noop() {
+        let all = 0xFFFFu64;
+        assert_eq!(compute_masks(all, all, false, true), None);
+        assert_eq!(compute_masks(all, all, true, true), None);
+    }
+
+    #[test]
+    fn bg_mask_restricted_process_mask_with_no_non_better_cores_is_noop() {
+        // Process affinity restricted strictly inside P-cores: bg == 0 -> no-op.
+        let better = 0x0000_FFFFu64;
+        let allowed_subset_of_better = 0x0000_0FFFu64;
+        assert_eq!(compute_masks(better, allowed_subset_of_better, false, true), None);
+        assert_eq!(compute_masks(better, allowed_subset_of_better, true, true), None);
+
+        // Process affinity restricted strictly to E-cores: better & allowed == 0 -> no-op.
+        let allowed_only_ecores = 0x000F_0000u64;
+        assert_eq!(compute_masks(better, allowed_only_ecores, false, true), None);
+        assert_eq!(compute_masks(better, allowed_only_ecores, true, true), None);
+    }
+
+    #[test]
+    fn bg_mask_disabled_keeps_baseline() {
+        // LARP_BG_ISOLATE=0 keeps better-core binding and leaves bg = None.
+        assert_eq!(
+            compute_masks(0x0000_FFFF, 0x000F_FFFF, false, false),
+            Some((0x0000_FFFF, None))
+        );
+        assert_eq!(
+            compute_masks(0x0000_FFFF, 0xFFFF_FFFF, false, false),
+            Some((0x0000_FFFF, None))
+        );
+    }
+
+    #[test]
+    fn parse_bg_isolate_aliases_and_defaults() {
+        assert!(!parse_bg_isolate(None));
+        for off in ["", " ", "0", " 0 ", "off", "OFF", "false", "False", "no", "NO"] {
+            assert!(!parse_bg_isolate(Some(off)), "{off:?} should parse as false");
+        }
+        for on in ["1", " 1 ", "on", "ON", "true", "True", "yes", "YES"] {
+            assert!(parse_bg_isolate(Some(on)), "{on:?} should parse as true");
+        }
+        for unknown in ["2", "maybe", "disabled", "enabled"] {
+            assert!(!parse_bg_isolate(Some(unknown)), "{unknown:?} should fall back to false");
+        }
     }
 }

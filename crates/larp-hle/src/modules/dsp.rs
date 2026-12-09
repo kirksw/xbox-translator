@@ -120,6 +120,7 @@ impl DspPool {
 }
 
 fn dsp_worker(pool: Arc<DspPool>) {
+    super::placement::background_thread();
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::{

@@ -1258,6 +1258,7 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<ReapItem>> {
         std::thread::Builder::new()
             .name("larp-reaper".into())
             .spawn(move || {
+                background_thread();
                 while let Ok(job) = rx.recv() {
                     match job {
                         ReapItem::One(bytes, item) => {
@@ -1936,6 +1937,36 @@ pub fn on_frame_thread(start: fn()) {
 pub(crate) fn frame_thread() {
     if let Some(start) = ON_FRAME_THREAD.get() {
         start();
+    }
+}
+
+/// What each of the layer's background worker threads calls first when
+/// `LARP_BG_ISOLATE` is enabled (`larp-hle`'s placement: binds it to the
+/// host's non-better cores, i.e. E-cores or secondary CCD).
+static ON_BG_THREAD: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what each of the layer's background worker threads calls first.
+pub fn on_background_thread(start: fn()) {
+    let _ = ON_BG_THREAD.set(start);
+}
+
+/// Called first by each of the layer's background worker threads. No-op
+/// unless `on_background_thread` was registered (`LARP_BG_ISOLATE=1` with
+/// a non-empty non-better core mask).
+pub(crate) fn background_thread() {
+    if let Some(start) = ON_BG_THREAD.get() {
+        start();
+    }
+}
+
+/// Calls [`background_thread`] when background worker isolation is active,
+/// otherwise falls back to [`frame_thread`] (preserving baseline
+/// `LARP_BG_ISOLATE=0` placement for threads such as `larp-textures`).
+pub(crate) fn background_thread_or_frame() {
+    if let Some(start) = ON_BG_THREAD.get() {
+        start();
+    } else {
+        frame_thread();
     }
 }
 
@@ -6102,6 +6133,8 @@ static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 fn lander() {
     if !crate::perf_flags::opt_async_reset() {
         frame_thread();
+    } else {
+        background_thread();
     }
     loop {
         let landed = {

@@ -632,6 +632,7 @@ fn ensure_fresh_worker(guard: &mut FreshPools, device: &ID3D12Device) {
     let spawned = std::thread::Builder::new()
         .name("larp-fresh-heap".into())
         .spawn(|| {
+            crate::host::background_thread();
             let (lock, cv) = &FRESH;
             loop {
                 let work = {
