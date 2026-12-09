@@ -261,8 +261,9 @@ impl HostList {
         }
     }
 
-    /// Exclusive-ownership lock-free equivalent of [`HostList::clear`],
-    /// avoiding 10 sequential mutex lock/unlocks per recycled/reset list.
+    /// Exclusive-ownership equivalent of [`HostList::clear`], eliding all
+    /// per-field `HostList` mutex lock/unlocks via `Mutex::get_mut` (while
+    /// `crate::query::reset` still updates query state).
     pub(super) fn clear_mut(&mut self) {
         self._alive.used();
         *self.id.get_mut() = fresh_id();

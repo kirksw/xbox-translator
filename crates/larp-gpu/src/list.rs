@@ -1096,6 +1096,20 @@ fn note_upload_range(this: This, at: u64, size: u64) {
     }
 }
 
+/// Clears the upload arena on a backing `List` when an abandoned thin
+/// recording drops before returning the backing list to `BACKS`, releasing
+/// any attached [`UploadSlab`]s immediately instead of retaining them while
+/// the backing list sits idle.
+#[cfg_attr(test, allow(dead_code))]
+pub(super) fn reset_uploads(this: This) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: `this` is a backing `List` owned exclusively by the dropping `Recording`.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    list.uploads.reset();
+}
+
 /// Allocates a new [`List`] (`is_thin = true` uses the thin capture vtable and
 /// skips allocating a `HostList` on the front end).
 fn boxed(kind: u32, pipeline: This, is_thin: bool) -> Box<List> {

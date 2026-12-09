@@ -377,11 +377,11 @@ thread_local! {
     static TLS_WORDS: std::cell::RefCell<Vec<Vec<u64>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn take_words() -> Vec<u64> {
+fn take_words_from(global: &Mutex<Vec<Vec<u64>>>) -> Vec<u64> {
     if let Some(buf) = TLS_WORDS.with_borrow_mut(|v| v.pop()) {
         return buf;
     }
-    let mut words = held(&WORDS);
+    let mut words = held(global);
     let Some(first) = words.pop() else {
         drop(words);
         return Vec::with_capacity(CHUNK + 256);
@@ -393,6 +393,10 @@ fn take_words() -> Vec<u64> {
         }
     });
     first
+}
+
+fn take_words() -> Vec<u64> {
+    take_words_from(&WORDS)
 }
 /// Queue of recordings that have untranslated chunks ready.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
@@ -582,6 +586,12 @@ impl Drop for Recording {
             if !inner.closed {
                 #[cfg(not(test))]
                 super::close(inner.back as This);
+            }
+            if self.abandoned.load(Acquire) {
+                #[cfg(not(test))]
+                super::reset_uploads(inner.back as This);
+                #[cfg(test)]
+                tests::reset_back_uploads(inner.back);
             }
             held(&BACKS).push(inner.back);
         }
@@ -1829,9 +1839,16 @@ mod tests {
 
     thread_local! {
         static LOG: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// Simulates backing-list `uploads.slabs` retention for unit tests.
+        static BACK_SLABS: std::cell::RefCell<Vec<(usize, Arc<super::super::UploadSlab>)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    pub(super) fn translate(_list: This, stream: &[u64], abandoned: impl Fn() -> bool) -> bool {
+    pub(super) fn reset_back_uploads(back: usize) {
+        BACK_SLABS.with_borrow_mut(|slabs| slabs.retain(|(b, _)| *b != back));
+    }
+
+    pub(super) fn translate(list: This, stream: &[u64], abandoned: impl Fn() -> bool) -> bool {
         let mut i = 0;
         let mut closed = false;
         while i < stream.len() {
@@ -1840,11 +1857,15 @@ mod tests {
             let len = (hdr >> 16) as usize;
             let w = &stream[i + 1..i + 1 + len];
             i += 1 + len;
+            let skip = abandoned();
             if op == OP_UPLOAD && !w.is_empty() {
                 // SAFETY: raw `Arc<UploadSlab>` from `Front::allocate_upload`, named once.
-                unsafe { drop(Arc::from_raw(w[0] as *const super::UploadSlab)) };
+                let slab = unsafe { Arc::from_raw(w[0] as *const super::UploadSlab) };
+                if !skip {
+                    BACK_SLABS.with_borrow_mut(|slabs| slabs.push((list as usize, slab)));
+                }
             }
-            if abandoned() && op != OP_CLOSE && op != OP_RESET {
+            if skip && op != OP_CLOSE && op != OP_RESET {
                 continue;
             }
             LOG.with_borrow_mut(|log| log.push(op));
@@ -1924,6 +1945,9 @@ mod tests {
         let rec = f.recording.clone().unwrap();
         rec.run();
         rec.wait();
+        // Simulate submit/recycle releasing backing list slabs.
+        let back = held(&rec.inner).back;
+        reset_back_uploads(back);
 
         let ops = LOG.with_borrow_mut(std::mem::take);
         assert_eq!(
@@ -1981,30 +2005,40 @@ mod tests {
         f.recording = None;
         drop(rec3);
         assert_eq!(weak3.strong_count(), 0, "Recording::drop must free untranslated UploadSlab");
+
+        // 4. Slab attached to `back` BEFORE `Front::leave` sets `abandoned` is released on `Recording::drop`.
+        f.begin(0, std::ptr::null());
+        let p4 = f.allocate_upload(128, 16);
+        assert!(!p4.is_null());
+        let weak4 = Arc::downgrade(f.upload_slab.as_ref().expect("slab active"));
+        let rec4 = f.recording.clone().unwrap();
+        f.hand_over();
+        rec4.run(); // translates OP_UPLOAD while NOT abandoned -> slab attached to `back`
+        assert_eq!(weak4.strong_count(), 2, "Front + backing list hold attached slab");
+        held(&READY).retain(|r| !Arc::ptr_eq(r, &rec4));
+        drop(rec4);
+        f.leave(); // marks abandoned and drops Recording -> must reset `back` uploads
+        assert_eq!(weak4.strong_count(), 0, "abandoned Recording::drop must release attached back slabs");
     }
 
     #[test]
     fn tls_words_cache_bounded_cap() {
         TLS_WORDS.with_borrow_mut(|v| v.clear());
-        {
-            let mut global = held(&WORDS);
-            global.clear();
-            for _ in 0..16 {
-                global.push(Vec::with_capacity(CHUNK + 256));
-            }
-        }
-        // First take_words() pops 1 and refills TLS up to TLS_WORDS_CAP.
-        let _w0 = take_words();
+        let local_pool: Mutex<Vec<Vec<u64>>> = Mutex::new(
+            (0..16).map(|_| Vec::with_capacity(CHUNK + 256)).collect(),
+        );
+        // First take_words_from() pops 1 and refills TLS up to TLS_WORDS_CAP.
+        let _w0 = take_words_from(&local_pool);
         let tls_len = TLS_WORDS.with_borrow(|v| v.len());
         assert_eq!(tls_len, TLS_WORDS_CAP);
-        assert_eq!(held(&WORDS).len(), 16 - 1 - TLS_WORDS_CAP);
+        assert_eq!(held(&local_pool).len(), 16 - 1 - TLS_WORDS_CAP);
 
-        // Next TLS_WORDS_CAP calls drain TLS without touching WORDS.
+        // Next TLS_WORDS_CAP calls drain TLS without touching local_pool.
         for _ in 0..TLS_WORDS_CAP {
-            let _w = take_words();
+            let _w = take_words_from(&local_pool);
         }
         assert_eq!(TLS_WORDS.with_borrow(|v| v.len()), 0);
-        assert_eq!(held(&WORDS).len(), 16 - 1 - TLS_WORDS_CAP);
+        assert_eq!(held(&local_pool).len(), 16 - 1 - TLS_WORDS_CAP);
     }
 
     #[test]

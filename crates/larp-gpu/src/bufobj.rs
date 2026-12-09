@@ -1157,7 +1157,7 @@ pub(crate) fn used_open(object: &Object) {
 /// A list that used `objects` under open locks is being submitted: those
 /// whose lock is open still are counted (must be 0).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn submitting(objects: Vec<Arc<Object>>) {
+pub(crate) fn submitting(objects: &[Arc<Object>]) {
     for o in objects.iter().filter(|o| o.lock_open() && o.in_class()) {
         add(SUBMITTED_OPEN, 1);
         let first = {

@@ -3629,10 +3629,48 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
     }
 }
 
+/// Core driver for [`objects_written_batch`]: resolves shadows once under a
+/// shared generation snapshot, and falls back to fresh per-object lookups for
+/// any remaining entries if `BUFFERS` is mutated (`gen_now() != snap_gen`)
+/// while an earlier upload is in flight.
+fn run_objects_written_batch_into<O, S>(
+    objects: &[O],
+    resolved: &mut Vec<Option<S>>,
+    gen_now: impl Fn() -> u64,
+    batch_lookup: impl FnOnce(&[O], &mut Vec<Option<S>>) -> u64,
+    single_lookup: impl Fn(&O) -> Option<S>,
+    mut upload: impl FnMut(&O, S),
+) {
+    if objects.is_empty() {
+        return;
+    }
+    resolved.clear();
+    let snap_gen = batch_lookup(objects, resolved);
+    let mut fallback_from: Option<usize> = None;
+    for (idx, cached) in resolved.drain(..).enumerate() {
+        if idx > 0 && gen_now() != snap_gen {
+            fallback_from = Some(idx);
+            break;
+        }
+        if let Some(shadow) = cached {
+            upload(&objects[idx], shadow);
+        }
+    }
+    if let Some(start) = fallback_from {
+        for obj in &objects[start..] {
+            if let Some(shadow) = single_lookup(obj) {
+                upload(obj, shadow);
+            }
+        }
+    }
+}
+
 /// Batched [`object_written`] for a submission's deduplicated `open_uses`:
 /// acquires `BUFFERS` read lock once for the entire slice, drops it before
 /// running `owned_upload` (preserving `shadow.upload_lock -> OWNED_SENDS`),
 /// and invokes `on_sent(bytes)` for each object whose shadow was uploaded.
+/// If `BUFFERS` is mutated (`OPENED` advances) while an earlier upload is in
+/// flight, falls back to fresh per-object lookups for the remaining objects.
 pub(crate) fn objects_written_batch(
     objects: &[Arc<crate::bufobj::Object>],
     mut on_sent: impl FnMut(u64),
@@ -3641,7 +3679,7 @@ pub(crate) fn objects_written_batch(
         return;
     }
     thread_local! {
-        static RESOLVED: std::cell::RefCell<Vec<(Arc<Shadow>, u64)>> =
+        static RESOLVED: std::cell::RefCell<Vec<Option<Arc<Shadow>>>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }
     struct ClearOnDrop;
@@ -3652,26 +3690,85 @@ pub(crate) fn objects_written_batch(
     }
     let _clear = ClearOnDrop;
     RESOLVED.with_borrow_mut(|resolved| {
-        resolved.clear();
-        {
-            let map = buffers();
-            for object in objects {
+        run_objects_written_batch_into(
+            objects,
+            resolved,
+            || OPENED.load(Ordering::Acquire),
+            |objs, out| {
+                let map = buffers();
+                let snap_gen = OPENED.load(Ordering::Acquire);
+                for object in objs {
+                    let start = object.start as u64;
+                    let shadow = map
+                        .range((start, 0)..=(start, usize::MAX))
+                        .find(|(_, e)| e.object.as_ref().is_some_and(|o| Arc::ptr_eq(o, object)))
+                        .and_then(|(_, e)| e.shadow.clone())
+                        .filter(|s| s.uploaded.is_some());
+                    out.push(shadow);
+                }
+                snap_gen
+            },
+            |object| {
                 let start = object.start as u64;
-                if let Some(shadow) = map
-                    .range((start, 0)..=(start, usize::MAX))
+                let map = buffers();
+                map.range((start, 0)..=(start, usize::MAX))
                     .find(|(_, e)| e.object.as_ref().is_some_and(|o| Arc::ptr_eq(o, object)))
                     .and_then(|(_, e)| e.shadow.clone())
                     .filter(|s| s.uploaded.is_some())
-                {
-                    resolved.push((shadow, object.len as u64));
-                }
-            }
-        }
-        for (shadow, bytes) in resolved.drain(..) {
-            owned_upload(&shadow, Upload::Written);
-            on_sent(bytes);
-        }
+            },
+            |object, shadow| {
+                owned_upload(&shadow, Upload::Written);
+                on_sent(object.len as u64);
+            },
+        );
     });
+}
+
+#[cfg(test)]
+mod batch_open_uses_tests {
+    use super::run_objects_written_batch_into;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn batch_falls_back_to_fresh_lookup_when_buffers_mutates_mid_upload() {
+        let epoch = AtomicU64::new(1);
+        let table: RefCell<HashMap<u32, &'static str>> =
+            RefCell::new(HashMap::from([(1, "A_v1"), (2, "B_v1"), (3, "C_v1")]));
+        let objects = [1u32, 2u32, 3u32];
+        let mut scratch = Vec::new();
+        let mut uploaded = Vec::new();
+
+        run_objects_written_batch_into(
+            &objects,
+            &mut scratch,
+            || epoch.load(Ordering::Acquire),
+            |objs, out| {
+                let snap = epoch.load(Ordering::Acquire);
+                let map = table.borrow();
+                for &k in objs {
+                    out.push(map.get(&k).copied());
+                }
+                snap
+            },
+            |&k| table.borrow().get(&k).copied(),
+            |&k, shadow| {
+                uploaded.push((k, shadow));
+                if k == 1 {
+                    // Simulate concurrent BUFFERS mutation while upload A is in flight:
+                    // remove B and replace C's shadow.
+                    let mut map = table.borrow_mut();
+                    map.remove(&2);
+                    map.insert(3, "C_v2");
+                    epoch.fetch_add(1, Ordering::Release);
+                }
+            },
+        );
+
+        assert_eq!(uploaded, vec![(1, "A_v1"), (3, "C_v2")]);
+        assert!(scratch.is_empty());
+    }
 }
 
 /// The taken buffer at `start` (`crate::wcheap`) closed a write lock: the

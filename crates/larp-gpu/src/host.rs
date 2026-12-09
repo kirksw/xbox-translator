@@ -11050,7 +11050,7 @@ impl Host {
                             }
                         });
                         #[cfg(feature = "diagnostics")]
-                        crate::bufobj::submitting(used.clone());
+                        crate::bufobj::submitting(used.as_slice());
                     }
                     used.clear();
                 });
