@@ -400,7 +400,8 @@ fn test_readback(buf: &[u8]) -> Arc<Readback> {
         sent: AtomicU64::new(0),
         seq: AtomicU64::new(0),
         open_locks: std::sync::atomic::AtomicU32::new(0),
-        landed_during_lock: AtomicBool::new(false),
+        pending_land_gen: AtomicU64::new(0),
+        acked_land_gen: AtomicU64::new(0),
         title_io: Mutex::new(()),
         hash: Mutex::new(Some(*blake3::hash(buf).as_bytes())),
         #[cfg(feature = "diagnostics")]
@@ -623,6 +624,7 @@ fn disjoint_cpu_unlock_during_active_landing_is_uploaded_after_landing_finishes(
                 for (dst, src) in out.iter_mut().zip(storage.iter()) {
                     *dst = src.load(Relaxed);
                 }
+                true
             });
             uploaded
         })
@@ -710,7 +712,112 @@ fn landing_completing_before_closing_does_not_absorb_open_lock_cpu_write() {
         for (dst, src) in out.iter_mut().zip(storage.iter()) {
             *dst = src.load(Relaxed);
         }
+        true
     });
     assert!(uploaded[0..16].iter().all(|&b| b == 0xBB));
     assert!(uploaded[128..144].iter().all(|&b| b == 0xDD));
+}
+
+#[test]
+fn unreadable_close_does_not_clear_pending_landing_gen_for_concurrent_close() {
+    use std::sync::Barrier;
+
+    const LEN: usize = 256;
+    let storage: Arc<Vec<std::sync::atomic::AtomicU8>> =
+        Arc::new((0..LEN).map(|_| std::sync::atomic::AtomicU8::new(0x10)).collect());
+    let init = vec![0x10u8; LEN];
+    let rb = test_readback(&init);
+
+    // Two concurrent locks open on the readback object.
+    rb.begin_lock();
+    rb.begin_lock();
+
+    // Disjoint CPU write under lock B, while `land()` completes and absorbs it
+    // into the landed hash, bumping `pending_land_gen` to 1.
+    for dst in &storage[128..144] {
+        dst.store(0xEE, Relaxed);
+    }
+    {
+        let _io = rb.title_io.lock().unwrap_or_else(|e| e.into_inner());
+        rb.begin_land();
+        for dst in &storage[0..16] {
+            dst.store(0xCC, Relaxed);
+        }
+        let mut snap = [0u8; LEN];
+        for (dst, src) in snap.iter_mut().zip(storage.iter()) {
+            *dst = src.load(Relaxed);
+        }
+        rb.finish_land(Some(*blake3::hash(&snap).as_bytes()));
+    }
+    assert_eq!(rb.pending_land_gen.load(Ordering::Acquire), 1);
+    assert_eq!(rb.acked_land_gen.load(Ordering::Acquire), 0);
+
+    // Close B enters `should_upload_on_close`, samples `Equal`, and pauses
+    // inside `sample()` while Close A closes with `Unreadable` (decrementing
+    // `open_locks` 2->1, then Close B decrements 1->0).
+    let close_b_sampled = Arc::new(Barrier::new(2));
+    let close_a_done = Arc::new(Barrier::new(2));
+
+    let close_a = {
+        let rb = rb.clone();
+        let close_b_sampled = close_b_sampled.clone();
+        let close_a_done = close_a_done.clone();
+        std::thread::spawn(move || {
+            close_b_sampled.wait();
+            let action_a = rb.should_upload_on_close(|| None);
+            assert_eq!(action_a, CloseAction::Unreadable);
+            // `Unreadable` must leave `pending_land_gen > acked_land_gen`.
+            assert_eq!(rb.pending_land_gen.load(Ordering::Acquire), 1);
+            assert_eq!(rb.acked_land_gen.load(Ordering::Acquire), 0);
+            close_a_done.wait();
+        })
+    };
+
+    let action_b = rb.should_upload_on_close(|| {
+        let mut snap = [0u8; LEN];
+        for (dst, src) in snap.iter_mut().zip(storage.iter()) {
+            *dst = src.load(Relaxed);
+        }
+        let h = *blake3::hash(&snap).as_bytes();
+        close_b_sampled.wait();
+        close_a_done.wait();
+        Some(h)
+    });
+    close_a.join().unwrap();
+
+    assert_eq!(
+        action_b,
+        CloseAction::UploadContested,
+        "Close B must still see pending_land_gen > acked_land_gen after Close A returned Unreadable"
+    );
+    assert_eq!(rb.open_locks.load(Ordering::Acquire), 0);
+
+    // An unreadable upload snapshot must NOT advance `acked_land_gen`.
+    let mut failed_upload = vec![0u8; LEN];
+    rb.snapshot_for_upload(&mut failed_upload, |out| {
+        out.fill(0);
+        false
+    });
+    assert_eq!(rb.acked_land_gen.load(Ordering::Acquire), 0);
+
+    // A readable upload snapshot captures both landed and disjoint CPU bytes
+    // and advances `acked_land_gen` to 1.
+    let mut uploaded = vec![0u8; LEN];
+    rb.snapshot_for_upload(&mut uploaded, |out| {
+        for (dst, src) in out.iter_mut().zip(storage.iter()) {
+            *dst = src.load(Relaxed);
+        }
+        true
+    });
+    assert!(uploaded[0..16].iter().all(|&b| b == 0xCC));
+    assert!(uploaded[128..144].iter().all(|&b| b == 0xEE));
+    assert_eq!(rb.acked_land_gen.load(Ordering::Acquire), 1);
+
+    // Subsequent uncontested close with no new landing returns `Unchanged`.
+    rb.begin_lock();
+    let hash_after = *blake3::hash(&uploaded).as_bytes();
+    assert_eq!(
+        rb.should_upload_on_close(|| Some(hash_after)),
+        CloseAction::Unchanged
+    );
 }

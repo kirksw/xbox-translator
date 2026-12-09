@@ -75,10 +75,13 @@ pub(crate) struct Readback {
     /// mode-1 read locks — under which the title writes VFX triangle records —
     /// and write locks).
     open_locks: std::sync::atomic::AtomicU32,
-    /// Set by `land()` under `title_io` (before `finish_land` publishes the
-    /// even `seq`) whenever `open_locks > 0`, so `closing()` cannot miss a
-    /// disjoint CPU write absorbed into `land()`'s whole-object hash.
-    landed_during_lock: AtomicBool,
+    /// Monotonic generation bumped in `finish_land()` (under `title_io`,
+    /// before advancing `seq` to even) whenever `open_locks > 0`.
+    pending_land_gen: AtomicU64,
+    /// Highest `pending_land_gen` acknowledged by a readable upload snapshot
+    /// under `title_io`. Never cleared by `closing()`, so an `Unreadable` or
+    /// concurrent close can never drop a pending upload requirement.
+    acked_land_gen: AtomicU64,
     /// Serializes landing writes + `finish_land` against upload staging reads
     /// + `finish_upload` for this readback object (lock order: outer ->
     /// `title_io` -> `hash`; never held across WDDM/driver calls).
@@ -155,12 +158,12 @@ impl Readback {
 
     /// Publishes `hash` and ends a landing write (odd -> even `seq`) under
     /// `self.hash` so readers cannot compare a pre-landing byte snapshot
-    /// against a post-landing hash. Records `landed_during_lock` if any title
-    /// lock was open when the landing hashed title memory, BEFORE advancing
-    /// `seq` to even so `closing()`'s `Acquire` load of `seq` observes it.
+    /// against a post-landing hash. Bumps `pending_land_gen` if any title lock
+    /// was open when the landing hashed title memory, BEFORE advancing `seq`
+    /// to even so `closing()`'s `Acquire` load of `seq` observes it.
     fn finish_land(&self, hash: Option<[u8; 32]>) {
         if self.open_locks.load(Ordering::SeqCst) > 0 {
-            self.landed_during_lock.store(true, Ordering::Release);
+            self.pending_land_gen.fetch_add(1, Ordering::SeqCst);
         }
         let mut slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
         *slot = hash;
@@ -199,11 +202,16 @@ impl Readback {
 
     /// Reads title memory into `dst` and publishes its hash under `title_io`
     /// so an upload snapshot cannot overlap an in-flight landing write or
-    /// overwrite a newer landing's hash.
-    fn snapshot_for_upload(&self, dst: &mut [u8], read: impl FnOnce(&mut [u8])) {
+    /// overwrite a newer landing's hash. Acknowledges `pending_land_gen` only
+    /// when `read` succeeds (returns `true`).
+    fn snapshot_for_upload(&self, dst: &mut [u8], read: impl FnOnce(&mut [u8]) -> bool) {
         let _io = self.title_io.lock().unwrap_or_else(|e| e.into_inner());
-        read(dst);
+        let snap_gen = self.pending_land_gen.load(Ordering::Acquire);
+        let readable = read(dst);
         self.finish_upload(*blake3::hash(dst).as_bytes());
+        if readable {
+            self.acked_land_gen.fetch_max(snap_gen, Ordering::Release);
+        }
     }
 
     /// Notes that a title lock has opened on this readback object.
@@ -211,24 +219,23 @@ impl Readback {
         self.open_locks.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Classifies a lock close and updates open-lock tracking so any landing
-    /// that completed (and hashed title memory) while a lock was open forces a
-    /// conservative upload even if `compare_seqlocked` sees `Equal`.
+    /// Classifies a lock close and decrements `open_locks`. Never mutates
+    /// `pending_land_gen` or `acked_land_gen`: only a readable upload snapshot
+    /// in [`snapshot_for_upload`] advances `acked_land_gen`.
     fn should_upload_on_close(&self, sample: impl FnOnce() -> Option<[u8; 32]>) -> CloseAction {
         let compared = self.compare_seqlocked(sample);
-        let prev_open = self
+        let _ = self
             .open_locks
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .unwrap_or(0);
-        let landed_while_open = if prev_open <= 1 {
-            self.landed_during_lock.swap(false, Ordering::AcqRel)
-        } else {
-            self.landed_during_lock.load(Ordering::Acquire)
-        };
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        if matches!(compared, Compared::Unreadable) {
+            return CloseAction::Unreadable;
+        }
+        let unacked_land =
+            self.pending_land_gen.load(Ordering::SeqCst) > self.acked_land_gen.load(Ordering::Acquire);
         match compared {
-            Compared::Unreadable => CloseAction::Unreadable,
+            Compared::Unreadable => unreachable!(),
             Compared::NotJudged => CloseAction::UploadContested,
-            Compared::Equal(_, _) if landed_while_open => CloseAction::UploadContested,
+            Compared::Equal(_, _) if unacked_land => CloseAction::UploadContested,
             Compared::Equal(_, _) => CloseAction::Unchanged,
             Compared::Different { .. } => CloseAction::UploadChanged,
         }
@@ -365,7 +372,8 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
         sent: AtomicU64::new(0),
         seq: AtomicU64::new(0),
         open_locks: std::sync::atomic::AtomicU32::new(0),
-        landed_during_lock: AtomicBool::new(false),
+        pending_land_gen: AtomicU64::new(0),
+        acked_land_gen: AtomicU64::new(0),
         title_io: Mutex::new(()),
         hash: Mutex::new(None),
         #[cfg(feature = "diagnostics")]
@@ -678,8 +686,11 @@ pub(crate) fn land(backs: Vec<Back>) {
 /// overwrites a newer landing's hash.
 pub(crate) fn read_and_mark_sent(rb: &Readback, dst: &mut [u8]) {
     rb.snapshot_for_upload(dst, |out| {
-        if !crate::host::read_title(rb.start as *const u8, out) {
+        if crate::host::read_title(rb.start as *const u8, out) {
+            true
+        } else {
             out.fill(0);
+            false
         }
     });
 }
