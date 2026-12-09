@@ -2793,7 +2793,15 @@ impl HostHeap {
             } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
                 None
             } else {
-                make(&view, self.cpu(index))
+                FORMAT_QUERY_RETRY.with(|flag| flag.set(false));
+                let made = make(&view, self.cpu(index));
+                if made.is_none() && FORMAT_QUERY_RETRY.with(|flag| flag.replace(false)) {
+                    // Format-support query failed transiently: keep the mirror
+                    // slot unmade so a subsequent draw can retry once the query
+                    // succeeds rather than caching a stale null key.
+                    self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+                }
+                made
             };
             let mut skip_keep_none = false;
             if kept.is_none() && !self.sampler {
@@ -3392,8 +3400,18 @@ fn buffer_view_ok(
             } else {
                 D3D12_FORMAT_SUPPORT1_BUFFER
             };
-            buffer_format_support(format).0 & required.0 == required.0
+            match buffer_format_support(format) {
+                Some(support) => support.0 & required.0 == required.0,
+                None => {
+                    FORMAT_QUERY_RETRY.with(|flag| flag.set(true));
+                    false
+                }
+            }
         })
+}
+
+thread_local! {
+    static FORMAT_QUERY_RETRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn buffer_srv_view_ok(format: DXGI_FORMAT, buffer: &D3D12_BUFFER_SRV, width: u64) -> bool {
@@ -3420,23 +3438,35 @@ fn buffer_uav_view_ok(format: DXGI_FORMAT, buffer: &D3D12_BUFFER_UAV, width: u64
     )
 }
 
+/// Caches only determinate format-support query results (`Some(mask)`,
+/// including `Some(D3D12_FORMAT_SUPPORT1_NONE)` for genuinely unsupported
+/// formats). Transient errors (`None`) are never cached.
+fn cached_format_support(
+    slot: &std::sync::atomic::AtomicU64,
+    query: impl FnOnce() -> Option<D3D12_FORMAT_SUPPORT1>,
+) -> Option<D3D12_FORMAT_SUPPORT1> {
+    use std::sync::atomic::Ordering;
+    const PRESENT: u64 = 1u64 << 32;
+    let cached = slot.load(Ordering::Acquire);
+    if cached & PRESENT != 0 {
+        return Some(D3D12_FORMAT_SUPPORT1((cached & 0xFFFF_FFFF) as i32));
+    }
+    let support = query()?;
+    slot.store(PRESENT | u64::from(support.0 as u32), Ordering::Release);
+    Some(support)
+}
+
 /// Typed buffer views need the device's format support as well as a legal
 /// byte range. An element size alone does not imply buffer support.
-fn buffer_format_support(format: DXGI_FORMAT) -> D3D12_FORMAT_SUPPORT1 {
-    // All formats whose size `resource::element` knows fit here. Each is
-    // queried once for the process's host device, with no lock afterwards.
-    static FORMATS: [std::sync::OnceLock<D3D12_FORMAT_SUPPORT1>; 256] =
-        [const { std::sync::OnceLock::new() }; 256];
-    let Some(slot) = FORMATS.get(format.0 as usize) else {
-        return D3D12_FORMAT_SUPPORT1_NONE;
-    };
-    if let Some(&cached) = slot.get() {
-        return cached;
-    }
-    let Some(host) = host() else {
-        return D3D12_FORMAT_SUPPORT1_NONE;
-    };
-    *slot.get_or_init(|| {
+fn buffer_format_support(format: DXGI_FORMAT) -> Option<D3D12_FORMAT_SUPPORT1> {
+    // All formats whose size `resource::element` knows fit here. Each
+    // determinate `Ok` result is cached once for the process's host device,
+    // with no lock afterwards; `Err` results are left uncached.
+    static FORMATS: [std::sync::atomic::AtomicU64; 256] =
+        [const { std::sync::atomic::AtomicU64::new(0) }; 256];
+    let slot = FORMATS.get(format.0 as usize)?;
+    cached_format_support(slot, || {
+        let host = host()?;
         let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
             Format: format,
             ..Default::default()
@@ -3449,11 +3479,7 @@ fn buffer_format_support(format: DXGI_FORMAT) -> D3D12_FORMAT_SUPPORT1 {
                 size_of_val(&support) as u32,
             )
         };
-        if asked.is_ok() {
-            support.Support1
-        } else {
-            D3D12_FORMAT_SUPPORT1_NONE
-        }
+        asked.is_ok().then_some(support.Support1)
     })
 }
 
@@ -5224,5 +5250,53 @@ mod tests {
             assert!(buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 0, 16, 0, true, 4096, uav));
             assert!(buffer_view_ok(DXGI_FORMAT_UNKNOWN, 0, 16, 16, false, 4096, uav));
         }
+    }
+
+    #[test]
+    fn format_support_cache_does_not_poison_on_transient_error() {
+        use std::sync::atomic::AtomicU64;
+
+        let slot = AtomicU64::new(0);
+        let mut calls = 0;
+        // Transient error returns None and leaves slot uncached.
+        assert_eq!(
+            cached_format_support(&slot, || {
+                calls += 1;
+                None
+            }),
+            None
+        );
+        assert_eq!(calls, 1);
+
+        // Next call succeeds with a determinate mask and caches it.
+        assert_eq!(
+            cached_format_support(&slot, || {
+                calls += 1;
+                Some(D3D12_FORMAT_SUPPORT1_BUFFER)
+            }),
+            Some(D3D12_FORMAT_SUPPORT1_BUFFER)
+        );
+        assert_eq!(calls, 2);
+
+        // Subsequent call hits the cache without re-querying.
+        assert_eq!(
+            cached_format_support(&slot, || {
+                calls += 1;
+                panic!("cached slot must not re-query");
+            }),
+            Some(D3D12_FORMAT_SUPPORT1_BUFFER)
+        );
+        assert_eq!(calls, 2);
+
+        // Determinate `NONE` (0) is also cached properly.
+        let unsupported = AtomicU64::new(0);
+        assert_eq!(
+            cached_format_support(&unsupported, || Some(D3D12_FORMAT_SUPPORT1_NONE)),
+            Some(D3D12_FORMAT_SUPPORT1_NONE)
+        );
+        assert_eq!(
+            cached_format_support(&unsupported, || panic!("determinate NONE must be cached")),
+            Some(D3D12_FORMAT_SUPPORT1_NONE)
+        );
     }
 }

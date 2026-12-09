@@ -95,6 +95,16 @@ pub(crate) fn opt_release_held() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn slfg_no_camera() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_opt_in(
+        &ON,
+        "LARP_SLFG_NO_CAMERA",
+        "Streamline FG identity clip-to-clip transforms (skip title camera)",
+    )
+}
+
 /// Static registry of GPU performance flags, their defaults, and cross-flag notes.
 #[allow(dead_code)]
 pub(crate) struct FlagSpec {
@@ -118,6 +128,7 @@ pub(crate) const REGISTRY: &[FlagSpec] = &[
     FlagSpec { name: "LARP_OPT_TEX_POOL", default: true, notes: "normal-priority reaper + texevents 32 MiB arena pool" },
     FlagSpec { name: "LARP_OPT_FAST_STAND", default: true, notes: "4B TableScratch bump + memcmp stand + single-read decode" },
     FlagSpec { name: "LARP_OPT_FAST_VIEWS", default: true, notes: "lock-free note_buffer bitmap + mirror_written + fast ExecuteIndirect/copy" },
+    FlagSpec { name: "LARP_SLFG_NO_CAMERA", default: false, notes: "Streamline FG identity clip-to-clip transforms instead of title camera (#3838 comparison)" },
     FlagSpec { name: "LARP_OPT_FAST_DRAW", default: true, notes: "P13 stand fast-path, single decode, per-bind hoist, PSO-switch root caching" },
     FlagSpec { name: "LARP_SCOPED_COPY_BARRIER", default: false, notes: "opt-in scoped buffer-copy barriers (barriers.rs)" },
     FlagSpec { name: "LARP_HEAP_COALESCE", default: true, notes: "small fed-heap write coalescing (heapfeed.rs)" },

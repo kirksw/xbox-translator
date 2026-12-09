@@ -260,14 +260,15 @@ fn hook(hwnd: HWND) {
             .insert(hwnd as usize, previous);
         SetLastError(0);
         let replaced = wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, ours);
-        if replaced == 0 && GetLastError() != 0 {
+        let err = GetLastError();
+        if replaced == 0 && err != 0 {
             TITLE_PROCS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&(hwnd as usize));
             tracing::warn!(
                 hwnd = hwnd as usize,
-                error = %std::io::Error::last_os_error(),
+                error = %std::io::Error::from_raw_os_error(err as i32),
                 "title window: failed to install window procedure; leaving original intact"
             );
             return;

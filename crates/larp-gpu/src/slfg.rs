@@ -130,7 +130,11 @@ static REFLEX_READY: AtomicBool = AtomicBool::new(false);
 static SWAP_CHAIN_PROXIED: AtomicBool = AtomicBool::new(false);
 /// Why Streamline is not in, for the menu's status.
 static WHY_NOT: OnceLock<String> = OnceLock::new();
-/// The card Streamline's support was checked on ([`default_adapter`]).
+/// Whether `slInit` succeeded (adapter feature support is verified against the
+/// actual host device LUID in [`device_made`] before proxy handover).
+static INITIALIZED: AtomicBool = AtomicBool::new(false);
+/// The card Streamline's pre-device probe checked ([`default_adapter`]), kept
+/// for diagnostic comparison only.
 static CHECKED_ON: OnceLock<windows::Win32::Foundation::LUID> = OnceLock::new();
 
 struct Proxies {
@@ -258,12 +262,22 @@ fn load_and_init() -> Result<(), String> {
         return Err(format!("slInit failed: {} ({code})", abi::result_name(code)));
     }
     let adapter = default_adapter();
-    let luid = adapter.as_ref().map(|a| a.1);
-    if let Some(luid) = luid {
-        let _ = CHECKED_ON.set(luid);
+    if let Some((_, luid)) = &adapter {
+        let _ = CHECKED_ON.set(*luid);
     }
+    tracing::info!(
+        library = %path.display(),
+        probed_adapter = adapter.as_ref().map_or("?", |a| a.0.as_str()),
+        "Streamline loaded (manual hooking, no downloads; adapter support verified once host device is made)"
+    );
+    INITIALIZED.store(true, Release);
+    Ok(())
+}
+
+/// Queries Streamline for DLSS Frame Generation and Reflex support on the
+/// exact adapter `luid` the host D3D12 device was created on.
+fn check_adapter_support(sl: &Sl, luid: windows::Win32::Foundation::LUID) -> Result<(), String> {
     let supported = |feature: u32, name: &str| -> bool {
-        let Some(luid) = luid else { return false };
         let info = abi::AdapterInfo {
             base: abi::BaseStructure::new(abi::ADAPTER_INFO, 1),
             device_luid: std::ptr::from_ref(&luid).cast(),
@@ -283,18 +297,23 @@ fn load_and_init() -> Result<(), String> {
     };
     let framegen = supported(abi::FEATURE_DLSS_G, "DLSS Frame Generation");
     let reflex = supported(abi::FEATURE_REFLEX, "Reflex");
-    tracing::info!(
-        library = %path.display(),
-        adapter = adapter.as_ref().map_or("?", |a| a.0.as_str()),
-        framegen,
-        reflex,
-        "Streamline loaded (manual hooking, no downloads)"
-    );
-    if !(framegen && reflex) {
-        return Err("DLSS Frame Generation or Reflex is not supported on this adapter (see above)".into());
+    if framegen && reflex {
+        Ok(())
+    } else {
+        Err("DLSS Frame Generation or Reflex is not supported on the host device's adapter (see above)".into())
     }
-    SUPPORTED.store(true, Release);
-    Ok(())
+}
+
+/// Evaluates Streamline support against the actual created device's LUID
+/// (`made`), independent of what pre-device DXGI enumeration guessed.
+fn resolve_device_support(
+    probed: Option<windows::Win32::Foundation::LUID>,
+    made: windows::Win32::Foundation::LUID,
+    check_made: impl FnOnce(windows::Win32::Foundation::LUID) -> Result<(), String>,
+) -> Result<bool, String> {
+    let differed = probed.is_some_and(|p| p != made);
+    check_made(made)?;
+    Ok(differed)
 }
 
 fn requirements(sl: &Sl, feature: u32) -> String {
@@ -486,21 +505,9 @@ fn log_version(sl: &Sl, feature: u32, name: &str) {
 /// that proxy is returned for the host's own submissions (the swap chain is
 /// made on the proxy, [`swap_chain_factory`]); `None`: the host makes its
 /// queue as before.
-/// Why Streamline stays out: the host device was made on another card than
-/// its support was checked on (that card could not make the device the
-/// layer needs, and `create_host_device` went on to the next one).
-fn another_card(
-    checked: Option<windows::Win32::Foundation::LUID>,
-    made: windows::Win32::Foundation::LUID,
-) -> Option<String> {
-    let checked = checked?;
-    (checked != made)
-        .then(|| "the device was made on a different card from the one checked".to_owned())
-}
-
 #[cfg(test)]
 mod card_tests {
-    use super::{another_card, first_tried};
+    use super::{first_tried, resolve_device_support};
     use windows::Win32::Foundation::LUID;
     use windows::Win32::Graphics::Dxgi::{DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE};
 
@@ -523,13 +530,39 @@ mod card_tests {
         }
     }
 
+    /// Both mismatch directions on multi-GPU systems:
+    /// 1) Pre-device probe guessed an unsupported card, but the actual created
+    ///    device supports Streamline -> Streamline stays enabled.
+    /// 2) Pre-device probe guessed a supported card, but the actual created
+    ///    device does not support Streamline -> Streamline is disabled.
     #[test]
-    fn streamline_stays_out_when_the_device_is_on_another_card() {
-        assert_eq!(another_card(Some(luid(1)), luid(1)), None);
-        assert_eq!(another_card(None, luid(1)), None);
-        assert!(
-            another_card(Some(luid(2)), luid(1)).is_some_and(|why| why.contains("different card"))
+    fn device_support_follows_the_created_device_luid_in_both_mismatch_directions() {
+        let supported_gpu = luid(1);
+        let unsupported_gpu = luid(2);
+        let check = |target: LUID| {
+            if target == supported_gpu {
+                Ok(())
+            } else {
+                Err("unsupported adapter".to_owned())
+            }
+        };
+
+        // Guessed unsupported iGPU, created on supported dGPU -> enabled (differed = true).
+        assert_eq!(
+            resolve_device_support(Some(unsupported_gpu), supported_gpu, check),
+            Ok(true)
         );
+        // Guessed supported dGPU, created on unsupported fallback -> disabled.
+        assert!(resolve_device_support(Some(supported_gpu), unsupported_gpu, check).is_err());
+        // Same card, supported -> enabled (differed = false).
+        assert_eq!(
+            resolve_device_support(Some(supported_gpu), supported_gpu, check),
+            Ok(false)
+        );
+        // Same card, unsupported -> disabled.
+        assert!(resolve_device_support(Some(unsupported_gpu), unsupported_gpu, check).is_err());
+        // No pre-device probe -> follows created device directly.
+        assert_eq!(resolve_device_support(None, supported_gpu, check), Ok(false));
     }
 
     #[test]
@@ -547,18 +580,30 @@ mod card_tests {
 }
 
 pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
-    if !SUPPORTED.load(Acquire) {
-        return None;
-    }
-    // SAFETY: a plain query of the device.
-    let made = unsafe { device.GetAdapterLuid() };
-    if let Some(why) = another_card(CHECKED_ON.get().copied(), made) {
-        SUPPORTED.store(false, Release);
-        tracing::warn!("Streamline frame generation: {why}; larp's own present stays");
-        let _ = WHY_NOT.set(why);
+    if !INITIALIZED.load(Acquire) {
         return None;
     }
     let sl = SL.get()?;
+    // SAFETY: a plain query of the device.
+    let made = unsafe { device.GetAdapterLuid() };
+    match resolve_device_support(CHECKED_ON.get().copied(), made, |luid| check_adapter_support(sl, luid)) {
+        Ok(differed) => {
+            if differed {
+                tracing::info!(
+                    luid_low = made.LowPart,
+                    luid_high = made.HighPart,
+                    "Streamline: host device adapter differed from pre-device DXGI probe; verified supported on actual device"
+                );
+            }
+            SUPPORTED.store(true, Release);
+        }
+        Err(why) => {
+            SUPPORTED.store(false, Release);
+            tracing::warn!("Streamline frame generation: {why}; larp's own present stays");
+            let _ = WHY_NOT.set(why);
+            return None;
+        }
+    }
     // SAFETY: the native device.
     let code = unsafe { (sl.set_d3d_device)(device.as_raw()) };
     if code != 0 {
@@ -717,6 +762,15 @@ pub(crate) fn pcl_marker(frame: u64, kind: u32) -> i32 {
 
 // Frame generation at the present.
 
+#[derive(Clone, Copy)]
+struct History {
+    /// Render, motion-vector and output sizes of the last committed present.
+    sizes: [[u32; 2]; 3],
+    /// Effective title camera emitted on the last committed present (`None` if
+    /// projection-only fallback was used).
+    view: Option<crate::dlssfg::StreamlineView>,
+}
+
 #[derive(Default)]
 struct State {
     /// Frame generation on, and the frames generated to each it was asked.
@@ -726,8 +780,9 @@ struct State {
     most: u32,
     /// The input copies tagged last: kept until a later present.
     kept: Vec<Box<dyn std::any::Any + Send>>,
-    /// Render, motion-vector and output sizes of the last usable present.
-    previous_sizes: Option<[[u32; 2]; 3]>,
+    /// Effective sizes and camera committed only after constants, tags, and
+    /// FG enablement all succeeded on the previous present.
+    previous: Option<History>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -752,7 +807,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
     let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
-    let previous_sizes = state.previous_sizes.take();
+    let previous = state.previous.take();
     if frame == 0 {
         // Reflex is not active: no frame number, no markers, no generation.
         if wanted != 0 {
@@ -768,13 +823,15 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
-    let tagged = inputs.as_ref().is_some_and(|f| {
-        let constants = f.constants(previous_sizes != sizes);
+    let sizes_changed = previous.as_ref().map(|p| p.sizes) != sizes;
+    let previous_view = previous.map(|p| p.view);
+    let tagged_camera = inputs.as_ref().and_then(|f| {
+        let (constants, used_camera) = f.constants(previous_view, sizes_changed);
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
         if code != 0 {
             once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
-            return false;
+            return None;
         }
         let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
         let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
@@ -787,14 +844,14 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
         if code != 0 {
             once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
-            return false;
+            return None;
         }
         once!(
             info,
             render = ?f.render,
             motion_vectors = ?f.vectors_size,
             back_buffer = ?size,
-            camera = f.has_camera(),
+            camera = used_camera,
             near = constants.camera_near,
             far = constants.camera_far,
             fov = constants.camera_fov,
@@ -803,8 +860,9 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             mvec_scale = ?constants.mvec_scale,
             "Streamline: the first frame with depth and motion vectors tagged"
         );
-        true
+        Some(used_camera)
     });
+    let tagged = tagged_camera.is_some();
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
         let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
@@ -813,6 +871,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
+    let committed_view = inputs.as_ref().and_then(|f| f.view());
     if let Some(f) = inputs {
         state.kept.push(f.keep);
         if state.kept.len() > 4 {
@@ -820,8 +879,13 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         }
     }
     switch(functions, state, tagged, wanted, size);
-    if tagged && state.on {
-        state.previous_sizes = sizes;
+    if let (Some(used_camera), Some(sizes)) = (tagged_camera, sizes)
+        && state.on
+    {
+        state.previous = Some(History {
+            sizes,
+            view: if used_camera { committed_view } else { None },
+        });
     }
 }
 
@@ -912,7 +976,7 @@ pub(crate) fn resizing() {
         unsafe { set_options(&viewport, &options) };
         s.on = false;
         s.generated = 0;
-        s.previous_sizes = None;
+        s.previous = None;
         FG_PER.store(1, Relaxed);
     }
 }

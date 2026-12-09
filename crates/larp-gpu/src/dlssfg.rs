@@ -2047,9 +2047,9 @@ pub(crate) struct ForStreamline {
     pub render: [u32; 2],
     pub vectors_size: [u32; 2],
     projection: StreamlineProjection,
-    /// The title's camera of the frame and of the frame before it, when the
-    /// viewport record is the camera of the dispatch (#3838).
-    camera: Option<StreamlineCamera>,
+    /// The title's camera of this frame, when the viewport record matches the
+    /// dispatch and `LARP_SLFG_NO_CAMERA` is off (#3838).
+    view: Option<StreamlineView>,
     jitter: [f32; 2],
     vectors_scale: [f32; 2],
     reset: bool,
@@ -2059,41 +2059,21 @@ pub(crate) struct ForStreamline {
     pub keep: Box<dyn std::any::Any + Send>,
 }
 
-/// The title's camera of a frame given to Streamline, and of the frame given
-/// before it (`None`: none was, or that one had no camera).
+/// Opaque title camera view stored in Streamline's present history only after
+/// constants, resource tags, and FG enablement all succeed.
 #[derive(Clone, Copy)]
-struct StreamlineCamera {
-    view: View,
-    earlier: Option<View>,
-}
+pub(crate) struct StreamlineView(View);
 
-/// The camera of the last frame given to Streamline: `None` when the present
-/// before had no usable frame, `Some(None)` when its frame had no camera.
-static SL_EARLIER: Mutex<Option<Option<View>>> = Mutex::new(None);
-
-/// `LARP_SLFG_NO_CAMERA=1`: Streamline's frame generation is given identity
-/// clip-to-clip transforms and a camera at the origin, as from #590 to
-/// v1.3.0-rc.1, whatever the title's camera is.
-fn streamline_without_camera() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_SLFG_NO_CAMERA").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
-        });
-        if on {
-            tracing::info!("Streamline: the title's camera is not given to frame generation (LARP_SLFG_NO_CAMERA)");
-        }
-        on
-    })
-}
-
-/// The camera to give Streamline for a frame whose view is `now`, after a
-/// frame whose camera was `previous` (see [`SL_EARLIER`]); and whether the
-/// history must start anew: the first frame, or a change between the title's
-/// camera and none.
-fn streamline_camera(previous: Option<Option<View>>, now: Option<View>) -> (Option<StreamlineCamera>, bool) {
+/// Computes whether history must reset given the previous committed camera
+/// (`None` if no previous frame was committed, `Some(None)` if committed
+/// without a camera, `Some(Some(view))` if committed with a camera) and this
+/// frame's camera.
+fn streamline_history_step(
+    previous: Option<Option<StreamlineView>>,
+    now: Option<StreamlineView>,
+) -> (Option<StreamlineView>, bool) {
     let anew = previous.map(|earlier| earlier.is_some()) != Some(now.is_some());
-    (now.map(|view| StreamlineCamera { view, earlier: previous.flatten() }), anew)
+    (previous.flatten(), anew)
 }
 
 /// The camera part of Streamline's constants: the projection and its
@@ -2115,7 +2095,16 @@ struct StreamlineCameraConstants {
 const IDENTITY: [[f32; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
 
 impl StreamlineCameraConstants {
-    fn of(camera: Option<&StreamlineCamera>, projection: &StreamlineProjection) -> Self {
+    /// Returns `(constants, used_camera)` where `used_camera` is `true` iff
+    /// the title's camera constants were finite and actually emitted (not the
+    /// projection-only fallback). Whenever `reset_history` is true or there is
+    /// no earlier camera, both clip-to-clip transforms are `IDENTITY`.
+    fn of(
+        now: Option<&View>,
+        earlier: Option<&View>,
+        projection: &StreamlineProjection,
+        reset_history: bool,
+    ) -> (Self, bool) {
         let fallback = Self {
             to_clip: projection.to_clip,
             from_clip: projection.from_clip,
@@ -2127,14 +2116,19 @@ impl StreamlineCameraConstants {
             fov: projection.fov,
             aspect: projection.aspect,
         };
-        let Some(camera) = camera else { return fallback };
-        let view = &camera.view;
-        let earlier = camera.earlier.as_ref().unwrap_or(view);
+        let Some(view) = now else { return (fallback, false) };
+        let (clip_to_prev_clip, prev_clip_to_clip) = match earlier.filter(|_| !reset_history) {
+            Some(earlier) => (
+                single(&view.clip_to_clip_of(earlier)),
+                single(&earlier.clip_to_clip_of(view)),
+            ),
+            None => (IDENTITY, IDENTITY),
+        };
         let with_camera = Self {
             to_clip: single(&view.to_clip),
             from_clip: single(&view.from_clip),
-            clip_to_prev_clip: single(&view.clip_to_clip_of(earlier)),
-            prev_clip_to_clip: single(&earlier.clip_to_clip_of(view)),
+            clip_to_prev_clip,
+            prev_clip_to_clip,
             axes: view.axes(),
             near: view.near,
             far: view.far,
@@ -2147,7 +2141,7 @@ impl StreamlineCameraConstants {
             .flatten()
             .chain(with_camera.axes.iter().flatten())
             .all(|v| v.is_finite());
-        if finite { with_camera } else { fallback }
+        if finite { (with_camera, true) } else { (fallback, false) }
     }
 }
 
@@ -2193,15 +2187,6 @@ impl StreamlineProjection {
 /// The inputs of the frame last submitted, taken (each frame's once), for
 /// Streamline's frame generation. Consume the frame even with generation off.
 pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
-    let frame = streamline_frame(enabled);
-    if frame.is_none() {
-        // No frame given: the next one has no earlier camera.
-        *held(&SL_EARLIER) = None;
-    }
-    frame
-}
-
-fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
     let inputs = held(&SUBMITTED).take()?;
     if !enabled {
         return None;
@@ -2218,8 +2203,11 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
         NO_CAMERA.fetch_add(1, Relaxed);
         return None;
     };
-    let view = if streamline_without_camera() { None } else { inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) };
-    let (camera, anew) = streamline_camera(held(&SL_EARLIER).replace(view), view);
+    let view = if crate::perf_flags::slfg_no_camera() {
+        None
+    } else {
+        inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)).map(StreamlineView)
+    };
     TITLE_FRAMES.fetch_add(1, Relaxed);
     Some(ForStreamline {
         depth: inputs.copies.depth.clone(),
@@ -2227,10 +2215,10 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
         render: inputs.render,
         vectors_size: inputs.vectors_size,
         projection,
-        camera,
+        view,
         jitter: inputs.jitter,
         vectors_scale: inputs.vectors_scale,
-        reset: inputs.reset || anew,
+        reset: inputs.reset,
         depth_inverted: inputs.depth_inverted,
         vectors_jittered: inputs.vectors_jittered,
         keep: Box::new(inputs.copies.clone()),
@@ -2238,21 +2226,33 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
 }
 
 impl ForStreamline {
-    /// Whether the frame's constants are of the title's camera (else of the
-    /// dispatch's projection alone, with identity clip-to-clip transforms).
-    pub(crate) fn has_camera(&self) -> bool {
-        self.camera.is_some()
+    /// The validated title camera of this frame, to be committed to Streamline
+    /// present history only after constants, tags, and FG enablement succeed.
+    pub(crate) fn view(&self) -> Option<StreamlineView> {
+        self.view
     }
 
-    /// Streamline's common constants of the frame. The title's vectors
-    /// include the camera's motion (`camera_motion_included`); the camera
-    /// itself is the title's when there is one ([`StreamlineCameraConstants::of`]).
-    pub(crate) fn constants(&self, reset_history: bool) -> crate::slfg::abi::Constants {
+    /// Streamline's common constants of the frame and whether title camera
+    /// constants were actually emitted (`used_camera`). `previous` is the
+    /// camera of the last *committed* Streamline present (`None` if the last
+    /// present failed tagging/constants or FG was off).
+    pub(crate) fn constants(
+        &self,
+        previous: Option<Option<StreamlineView>>,
+        sizes_changed: bool,
+    ) -> (crate::slfg::abi::Constants, bool) {
         use crate::slfg::abi;
         let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
-        let camera = StreamlineCameraConstants::of(self.camera.as_ref(), &self.projection);
+        let (earlier, camera_changed) = streamline_history_step(previous, self.view);
+        let reset = self.reset || sizes_changed || camera_changed;
+        let (camera, used_camera) = StreamlineCameraConstants::of(
+            self.view.as_ref().map(|v| &v.0),
+            earlier.as_ref().map(|v| &v.0),
+            &self.projection,
+            reset,
+        );
         let [right, up, forward, at] = camera.axes;
-        abi::Constants {
+        let constants = abi::Constants {
             base: abi::BaseStructure::new(abi::CONSTANTS, 2),
             camera_view_to_clip: camera.to_clip,
             clip_to_camera_view: camera.from_clip,
@@ -2274,20 +2274,21 @@ impl ForStreamline {
             depth_inverted: abi::boolean(self.depth_inverted),
             camera_motion_included: abi::TRUE,
             motion_vectors_3d: abi::FALSE,
-            reset: abi::boolean(self.reset || reset_history),
+            reset: abi::boolean(reset),
             orthographic_projection: abi::FALSE,
             motion_vectors_dilated: abi::FALSE,
             motion_vectors_jittered: abi::boolean(self.vectors_jittered),
             min_relative_linear_depth_object_separation: 40.0,
-        }
+        };
+        (constants, used_camera)
     }
 }
 
 #[cfg(test)]
 mod streamline_camera_tests {
     use super::{
-        Camera, IDENTITY, NO_UPSCALER, StreamlineCameraConstants, StreamlineProjection, View,
-        mul, no_upscaler, refused_at_any_size, streamline_camera,
+        Camera, IDENTITY, NO_UPSCALER, StreamlineCameraConstants, StreamlineProjection,
+        StreamlineView, View, mul, no_upscaler, refused_at_any_size, streamline_history_step,
     };
 
     const NEAR: f32 = 0.2;
@@ -2361,9 +2362,10 @@ mod streamline_camera_tests {
     #[test]
     fn a_moving_camera_gives_streamline_the_transform_between_its_two_frames() {
         let (earlier, now) = (view([10.0, 2.0, 5.0], 0.10), view([10.6, 2.0, 4.1], 0.14));
-        let (camera, anew) = streamline_camera(Some(Some(earlier)), Some(now));
+        let (prev, anew) = streamline_history_step(Some(Some(StreamlineView(earlier))), Some(StreamlineView(now)));
         assert!(!anew);
-        let constants = StreamlineCameraConstants::of(camera.as_ref(), &projection());
+        let (constants, used_camera) = StreamlineCameraConstants::of(Some(&now), prev.as_ref().map(|v| &v.0), &projection(), anew);
+        assert!(used_camera);
         assert_ne!(constants.clip_to_prev_clip, IDENTITY);
         let point = [12.0, 3.0, -20.0];
         let (was, is) = (seen(&earlier, point), seen(&now, point));
@@ -2386,9 +2388,10 @@ mod streamline_camera_tests {
     #[test]
     fn a_camera_at_rest_gives_streamline_identities() {
         let now = view([1.0, 2.0, 3.0], 0.5);
-        let (camera, anew) = streamline_camera(Some(Some(now)), Some(now));
+        let (prev, anew) = streamline_history_step(Some(Some(StreamlineView(now))), Some(StreamlineView(now)));
         assert!(!anew);
-        let constants = StreamlineCameraConstants::of(camera.as_ref(), &projection());
+        let (constants, used_camera) = StreamlineCameraConstants::of(Some(&now), prev.as_ref().map(|v| &v.0), &projection(), anew);
+        assert!(used_camera);
         for (row, identity) in constants.clip_to_prev_clip.iter().zip(IDENTITY) {
             for (got, want) in row.iter().zip(identity) {
                 assert!((got - want).abs() < 1e-4, "{:?}", constants.clip_to_prev_clip);
@@ -2399,28 +2402,74 @@ mod streamline_camera_tests {
     #[test]
     fn streamline_history_starts_anew_when_the_camera_comes_or_goes() {
         let now = view([0.0, 0.0, 0.0], 0.0);
-        let (camera, anew) = streamline_camera(None, Some(now));
-        assert!(anew && camera.is_some_and(|c| c.earlier.is_none()));
-        let constants = StreamlineCameraConstants::of(camera.as_ref(), &projection());
+        let (prev, anew) = streamline_history_step(None, Some(StreamlineView(now)));
+        assert!(anew && prev.is_none());
+        let (constants, used_camera) = StreamlineCameraConstants::of(Some(&now), prev.as_ref().map(|v| &v.0), &projection(), anew);
+        assert!(used_camera);
         assert_eq!(constants.clip_to_prev_clip, IDENTITY);
         assert_eq!(constants.prev_clip_to_clip, IDENTITY);
-        let (camera, anew) = streamline_camera(Some(None), Some(now));
-        assert!(anew && camera.is_some_and(|c| c.earlier.is_none()));
-        let (camera, anew) = streamline_camera(Some(Some(now)), None);
-        assert!(anew && camera.is_none());
-        let (camera, anew) = streamline_camera(Some(None), None);
-        assert!(!anew && camera.is_none());
+        let (prev, anew) = streamline_history_step(Some(None), Some(StreamlineView(now)));
+        assert!(anew && prev.is_none());
+        let (prev, anew) = streamline_history_step(Some(Some(StreamlineView(now))), None);
+        assert!(anew && prev.is_some());
+        let (prev, anew) = streamline_history_step(Some(None), None);
+        assert!(!anew && prev.is_none());
     }
 
     #[test]
     fn streamline_without_a_camera_gets_the_dispatch_projection_and_identities() {
         let projection = projection();
-        let constants = StreamlineCameraConstants::of(None, &projection);
+        let (constants, used_camera) = StreamlineCameraConstants::of(None, None, &projection, false);
+        assert!(!used_camera);
         assert_eq!(constants.clip_to_prev_clip, IDENTITY);
         assert_eq!(constants.prev_clip_to_clip, IDENTITY);
         assert_eq!(constants.to_clip, projection.to_clip);
         assert_eq!(constants.from_clip, projection.from_clip);
         assert_eq!(constants.axes, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]]);
+    }
+
+    #[test]
+    fn rejected_frame_resets_history_and_nonfinite_camera_reports_fallback() {
+        let proj = projection();
+        let cam1 = view([10.0, 2.0, 5.0], 0.10);
+        let cam2 = view([10.6, 2.0, 4.1], 0.14);
+        let cam3 = view([11.4, 2.0, 3.0], 0.20);
+
+        // Frame 1 succeeds and commits cam1.
+        let mut committed: Option<Option<StreamlineView>> = None;
+        let (prev1, reset1) = streamline_history_step(committed.take(), Some(StreamlineView(cam1)));
+        assert!(reset1);
+        let (c1, used1) = StreamlineCameraConstants::of(Some(&cam1), prev1.as_ref().map(|v| &v.0), &proj, reset1);
+        assert!(used1);
+        assert_eq!(c1.clip_to_prev_clip, IDENTITY);
+        committed = Some(Some(StreamlineView(cam1)));
+
+        // Frame 2 fails tagging after taking history -> history is NOT re-committed.
+        let (_prev2, _reset2) = streamline_history_step(committed.take(), Some(StreamlineView(cam2)));
+        assert!(committed.is_none());
+
+        // Frame 3 sees empty committed history -> resets history and emits identity
+        // reprojection (never reprojecting from rejected cam2 or stale cam1).
+        let (prev3, reset3) = streamline_history_step(committed.take(), Some(StreamlineView(cam3)));
+        assert!(reset3 && prev3.is_none());
+        let (c3, used3) = StreamlineCameraConstants::of(Some(&cam3), prev3.as_ref().map(|v| &v.0), &proj, reset3);
+        assert!(used3);
+        assert_eq!(c3.clip_to_prev_clip, IDENTITY);
+        assert_eq!(c3.prev_clip_to_clip, IDENTITY);
+
+        // Explicit reset_history also forces identity even if earlier is present.
+        let (c_reset, used_reset) = StreamlineCameraConstants::of(Some(&cam3), Some(&cam2), &proj, true);
+        assert!(used_reset);
+        assert_eq!(c_reset.clip_to_prev_clip, IDENTITY);
+        assert_eq!(c_reset.prev_clip_to_clip, IDENTITY);
+
+        // Non-finite camera matrix falls back to projection-only and reports used_camera=false.
+        let mut bad = cam3;
+        bad.to_clip[0][0] = f64::INFINITY;
+        let (c_bad, used_bad) = StreamlineCameraConstants::of(Some(&bad), Some(&cam2), &proj, false);
+        assert!(!used_bad);
+        assert_eq!(c_bad.clip_to_prev_clip, IDENTITY);
+        assert_eq!(c_bad.to_clip, proj.to_clip);
     }
 
     #[test]

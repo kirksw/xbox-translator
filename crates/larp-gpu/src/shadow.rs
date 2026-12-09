@@ -3880,11 +3880,8 @@ fn copy_owned_piece(piece: &crate::staging::Piece, shadow: &Shadow, why: Upload)
             // card, hashed beside (the upload memory is write-combined).
             if let Some(rb) = &shadow.readback {
                 let mut beside = vec![0u8; len as usize];
-                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
-                    beside.fill(0);
-                }
+                crate::copyback::readbacks::read_and_mark_sent(rb, &mut beside);
                 into.copy_from_slice(&beside);
-                crate::copyback::readbacks::sent_up(rb, &beside);
             } else if !crate::host::read_title(shadow.start as *const u8, into) {
                 // A page not readable reads as zeros.
                 into.fill(0);

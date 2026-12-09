@@ -399,6 +399,7 @@ fn test_readback(buf: &[u8]) -> Arc<Readback> {
         landed_sent: AtomicU64::new(0),
         sent: AtomicU64::new(0),
         seq: AtomicU64::new(0),
+        title_io: Mutex::new(()),
         hash: Mutex::new(Some(*blake3::hash(buf).as_bytes())),
         #[cfg(feature = "diagnostics")]
         landings: AtomicU64::new(0),
@@ -499,7 +500,7 @@ fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
                         Compared::Equal(_, _) => {
                             equal_count.fetch_add(1, Relaxed);
                         }
-                        Compared::NotJudged => {
+                        Compared::NotJudged | Compared::Unreadable => {
                             not_judged_count.fetch_add(1, Relaxed);
                         }
                         Compared::Different { .. } => {
@@ -550,5 +551,93 @@ fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
         equal_count.load(Relaxed) > 0,
         "readers must judge an uncontested compare Equal (not_judged={})",
         not_judged_count.load(Relaxed)
+    );
+}
+
+#[test]
+fn disjoint_cpu_unlock_during_active_landing_is_uploaded_after_landing_finishes() {
+    use std::sync::Barrier;
+
+    const LEN: usize = 256;
+    let storage: Arc<Vec<std::sync::atomic::AtomicU8>> =
+        Arc::new((0..LEN).map(|_| std::sync::atomic::AtomicU8::new(0x10)).collect());
+    let init = vec![0x10u8; LEN];
+    let rb = test_readback(&init);
+
+    let land_entered = Arc::new(Barrier::new(2));
+    let allow_land_finish = Arc::new(Barrier::new(2));
+
+    let land_thread = {
+        let rb = rb.clone();
+        let storage = storage.clone();
+        let land_entered = land_entered.clone();
+        let allow_land_finish = allow_land_finish.clone();
+        std::thread::spawn(move || {
+            let _io = rb.title_io.lock().unwrap_or_else(|e| e.into_inner());
+            rb.begin_land();
+            // GPU lands into [0..16].
+            for dst in &storage[0..16] {
+                dst.store(0xAA, Relaxed);
+            }
+            // Pause mid-landing while CPU writes disjoint bytes and unlocks.
+            land_entered.wait();
+            allow_land_finish.wait();
+            let mut snap = [0u8; LEN];
+            for (dst, src) in snap.iter_mut().zip(storage.iter()) {
+                *dst = src.load(Relaxed);
+            }
+            rb.finish_land(Some(*blake3::hash(&snap).as_bytes()));
+        })
+    };
+
+    // Wait until landing is actively in progress (holding `title_io` with odd `seq`).
+    land_entered.wait();
+
+    // CPU writes disjoint bytes in [128..144] and unlocks.
+    for dst in &storage[128..144] {
+        dst.store(0xCC, Relaxed);
+    }
+    let action = rb.should_upload_on_close(|| {
+        let mut snap = [0u8; LEN];
+        for (dst, src) in snap.iter_mut().zip(storage.iter()) {
+            *dst = src.load(Relaxed);
+        }
+        Some(*blake3::hash(&snap).as_bytes())
+    });
+    assert_eq!(
+        action,
+        CloseAction::UploadContested,
+        "unlock during active landing must conservatively trigger an upload"
+    );
+
+    // Kick off the upload snapshot on a worker: it must serialize behind `title_io`
+    // until the landing completes, then capture BOTH landed and disjoint CPU bytes.
+    let upload_thread = {
+        let rb = rb.clone();
+        let storage = storage.clone();
+        std::thread::spawn(move || {
+            let mut uploaded = vec![0u8; LEN];
+            rb.snapshot_for_upload(&mut uploaded, |out| {
+                for (dst, src) in out.iter_mut().zip(storage.iter()) {
+                    *dst = src.load(Relaxed);
+                }
+            });
+            uploaded
+        })
+    };
+
+    allow_land_finish.wait();
+    land_thread.join().unwrap();
+    let uploaded = upload_thread.join().unwrap();
+
+    assert!(uploaded[0..16].iter().all(|&b| b == 0xAA), "landed GPU bytes preserved");
+    assert!(uploaded[128..144].iter().all(|&b| b == 0xCC), "disjoint CPU bytes uploaded");
+    assert!(uploaded[16..128].iter().all(|&b| b == 0x10), "untouched bytes preserved");
+
+    // Subsequent uncontested check matches the published upload hash.
+    let final_hash = *blake3::hash(&uploaded).as_bytes();
+    assert_eq!(
+        rb.compare_seqlocked(|| Some(final_hash)),
+        Compared::Equal(final_hash, 4)
     );
 }

@@ -2946,6 +2946,23 @@ fn rects_scratch_len(rects: u64, factor: u64, stride: u64) -> Option<u64> {
     rects.checked_mul(factor)?.checked_mul(stride)
 }
 
+/// Validates the title's source vertex range `first..first + count` against
+/// the bound vertex buffer (`address`, `size`, `stride`) with widening and
+/// checked arithmetic, returning the starting byte address `address + first * stride`.
+fn rects_source_start(address: u64, size: u32, stride: u32, first: u32, count: u32) -> Option<u64> {
+    if address == 0 || stride == 0 {
+        return None;
+    }
+    let stride = u64::from(stride);
+    let end_vertices = u64::from(first) + u64::from(count);
+    let end_bytes = end_vertices.checked_mul(stride)?;
+    if end_bytes > u64::from(size) {
+        return None;
+    }
+    let offset = u64::from(first).checked_mul(stride)?;
+    address.checked_add(offset)
+}
+
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     let slot = slot as usize;
     if roots.len() <= slot {
@@ -8107,7 +8124,10 @@ impl State {
             }
             let v = self.vertex[slot as usize];
             let stride = u64::from(v.stride);
-            let from = v.address + u64::from(first) * stride;
+            let Some(from) = rects_source_start(v.address, v.size, v.stride, first, count) else {
+                once!(slot, "rectangles: vertices outside their buffer, not drawn");
+                return false;
+            };
             // A product that overflows u64 is refused, not wrapped: a
             // wrapped size would hand the GPU a tiny buffer for a huge
             // draw.
@@ -8125,11 +8145,7 @@ impl State {
                 once!(slot, "rectangles: scratch size exceeds u32, not drawn");
                 return false;
             }
-            if v.address == 0
-                || stride == 0
-                || u64::from(first + count) * stride > u64::from(v.size)
-                || crate::shadow::find(from, vertex_len).is_none()
-            {
+            if crate::shadow::find(from, vertex_len).is_none() {
                 once!(slot, "rectangles: vertices outside their buffer, not drawn");
                 return false;
             }
@@ -9548,5 +9564,21 @@ mod hud_scissors_reuse_tests {
         assert!(scratch > u64::from(u32::MAX));
         assert_eq!(scratch, 8_589_926_400);
         assert_ne!(u64::from(scratch as u32), scratch, "the truncation is lossy");
+    }
+
+    #[test]
+    fn rects_source_start_rejects_overflow_and_out_of_bounds() {
+        use super::rects_source_start;
+        // Valid range.
+        assert_eq!(rects_source_start(0x1000, 256, 16, 4, 6), Some(0x1040));
+        // Null address or zero stride.
+        assert_eq!(rects_source_start(0, 256, 16, 0, 3), None);
+        assert_eq!(rects_source_start(0x1000, 256, 0, 0, 3), None);
+        // `first + count` overflowing u32 must not panic or wrap to a small end.
+        assert_eq!(rects_source_start(0x1000, u32::MAX, 16, u32::MAX, 3), None);
+        // `end_bytes` exceeding `v.size`.
+        assert_eq!(rects_source_start(0x1000, 128, 16, 4, 6), None);
+        // `v.address + first * stride` overflowing u64.
+        assert_eq!(rects_source_start(u64::MAX - 8, 64, 16, 1, 3), None);
     }
 }

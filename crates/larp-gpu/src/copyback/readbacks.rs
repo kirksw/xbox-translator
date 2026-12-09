@@ -71,6 +71,10 @@ pub(crate) struct Readback {
     /// Odd while the layer writes its title memory (a landing); moved by
     /// every landing and every upload.
     seq: AtomicU64,
+    /// Serializes landing writes + `finish_land` against upload staging reads
+    /// + `finish_upload` for this readback object (lock order: outer ->
+    /// `title_io` -> `hash`; never held across WDDM/driver calls).
+    title_io: Mutex<()>,
     /// The hash of its title memory as the layer last left it (a landing)
     /// or sent it up (an upload); `None` before either.
     hash: Mutex<Option<[u8; 32]>>,
@@ -166,7 +170,7 @@ impl Readback {
             return Compared::NotJudged;
         }
         let Some(now) = sample() else {
-            return Compared::NotJudged;
+            return Compared::Unreadable;
         };
         std::sync::atomic::fence(Ordering::Acquire);
         let slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
@@ -179,13 +183,46 @@ impl Readback {
             None => Compared::Different { now, seq, had_hash: false },
         }
     }
+
+    /// Reads title memory into `dst` and publishes its hash under `title_io`
+    /// so an upload snapshot cannot overlap an in-flight landing write or
+    /// overwrite a newer landing's hash.
+    fn snapshot_for_upload(&self, dst: &mut [u8], read: impl FnOnce(&mut [u8])) {
+        let _io = self.title_io.lock().unwrap_or_else(|e| e.into_inner());
+        read(dst);
+        self.finish_upload(*blake3::hash(dst).as_bytes());
+    }
+
+    /// Classifies a lock close and invokes `upload` whenever title memory
+    /// differs from the last published hash OR a concurrent landing prevented
+    /// a clean comparison (conservative upload so disjoint CPU writes during a
+    /// landing are never silently discarded).
+    fn should_upload_on_close(&self, sample: impl FnOnce() -> Option<[u8; 32]>) -> CloseAction {
+        match self.compare_seqlocked(sample) {
+            Compared::Unreadable => CloseAction::Unreadable,
+            Compared::Equal(_, _) => CloseAction::Unchanged,
+            Compared::NotJudged => CloseAction::UploadContested,
+            Compared::Different { .. } => CloseAction::UploadChanged,
+        }
+    }
+}
+
+/// Decision for [`closing`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseAction {
+    Unreadable,
+    Unchanged,
+    UploadContested,
+    UploadChanged,
 }
 
 /// Outcome of [`Readback::compare_seqlocked`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Compared {
-    /// A landing or upload ran concurrently, or title memory was unreadable.
+    /// A landing or upload ran concurrently.
     NotJudged,
+    /// Title memory could not be read.
+    Unreadable,
     /// Sample matched `self.hash` at the observed even `seq`.
     Equal([u8; 32], u64),
     /// Sample differed from `self.hash` (or `self.hash` was `None`) at an
@@ -299,6 +336,7 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
         landed_sent: AtomicU64::new(0),
         sent: AtomicU64::new(0),
         seq: AtomicU64::new(0),
+        title_io: Mutex::new(()),
         hash: Mutex::new(None),
         #[cfg(feature = "diagnostics")]
         landings: AtomicU64::new(0),
@@ -579,20 +617,23 @@ pub(crate) fn land(backs: Vec<Back>) {
             once!("a readback object's read-back buffer could not be mapped: not written");
             continue;
         }
-        rb.begin_land();
-        for &(from, to) in &c.ranges {
-            let at = rb.start + from;
-            let len = to - from;
-            crate::watch::our_write(at, len, || {
-                // SAFETY: this interval lies in the mapped range and was copied by the GPU.
-                crate::host::write_mapped(at as *mut u8, unsafe { data.cast::<u8>().add(from) }, len);
-            });
+        {
+            let _io = rb.title_io.lock().unwrap_or_else(|e| e.into_inner());
+            rb.begin_land();
+            for &(from, to) in &c.ranges {
+                let at = rb.start + from;
+                let len = to - from;
+                crate::watch::our_write(at, len, || {
+                    // SAFETY: this interval lies in the mapped range and was copied by the GPU.
+                    crate::host::write_mapped(at as *mut u8, unsafe { data.cast::<u8>().add(from) }, len);
+                });
+            }
+            // The whole object as the layer leaves it: what a lock's close and
+            // the check compare title memory with.
+            rb.finish_land(title_hash(rb));
         }
         // SAFETY: mapped above; nothing written.
         unsafe { c.buffer.Unmap(0, Some(&D3D12_RANGE::default())) };
-        // The whole object as the layer leaves it: what a lock's close and
-        // the check compare title memory with.
-        rb.finish_land(title_hash(rb));
         rb.landed_sent.store(back.frame + 1, Relaxed);
         #[cfg(feature = "diagnostics")]
         rb.landings.fetch_add(1, Relaxed);
@@ -601,10 +642,16 @@ pub(crate) fn land(backs: Vec<Back>) {
     }
 }
 
-/// `bytes`, the object's title memory, went up to its card copy
-/// (`crate::shadow`'s uploads): what the layer left on the card.
-pub(crate) fn sent_up(rb: &Readback, bytes: &[u8]) {
-    rb.finish_upload(*blake3::hash(bytes).as_bytes());
+/// Reads `rb`'s title memory into `dst` (zeroing on read failure) and records
+/// its hash as what the layer sent up to the card, serialized per object
+/// against [`land`] so an upload neither reads half-landed bytes nor
+/// overwrites a newer landing's hash.
+pub(crate) fn read_and_mark_sent(rb: &Readback, dst: &mut [u8]) {
+    rb.snapshot_for_upload(dst, |out| {
+        if !crate::host::read_title(rb.start as *const u8, out) {
+            out.fill(0);
+        }
+    });
 }
 
 // ----- The title's locks -----
@@ -661,16 +708,19 @@ pub(crate) fn locked(rb: &Readback, read: bool) {
 /// write, which goes up whole to the card ahead of the next submission.
 pub(crate) fn closing(rb: &Readback) {
     add(CLOSES, 1);
-    match rb.compare_seqlocked(|| title_hash(rb)) {
-        Compared::NotJudged => {
+    match rb.should_upload_on_close(|| title_hash(rb)) {
+        CloseAction::Unreadable => {
             add(CLOSE_NOT_JUDGED, 1);
             return;
         }
-        Compared::Equal(_, _) => {
+        CloseAction::Unchanged => {
             add(CLOSE_UNCHANGED, 1);
             return;
         }
-        Compared::Different { .. } => {}
+        CloseAction::UploadContested => {
+            add(CLOSE_NOT_JUDGED, 1);
+        }
+        CloseAction::UploadChanged => {}
     }
     add(CPU_WRITES, 1);
     add(CPU_WRITE_BYTES, rb.len as u64);
@@ -697,7 +747,7 @@ fn check(rb: &Readback, nothing_in_air: bool, frame: u64) {
     }
     add(C_READS, 1);
     let (have, seq, equal) = match rb.compare_seqlocked(|| title_hash(rb)) {
-        Compared::NotJudged => {
+        Compared::NotJudged | Compared::Unreadable => {
             add(C_NOT_HASHED, 1);
             return;
         }
