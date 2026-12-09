@@ -35,6 +35,9 @@ pub fn run(
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+    // Which processors title, frame, and background threads run on, before any
+    // early worker (dstorage store, watchdog feeder, title threads) starts.
+    larp_hle::modules::placement::start();
     // DirectStorage's decoded results, beside the translations.
     larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     // Keep an owner in this scope until the watchdog guard has joined its worker.
@@ -171,8 +174,6 @@ pub fn run(
         }
         larp_hle::modules::gameinput::install_dualsense_triggers();
     }
-    // Which processors title threads run on, before anything starts one.
-    larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     if let Some(res) = larp_hle::settings::requested_resolution() {

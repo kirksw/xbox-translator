@@ -133,6 +133,7 @@ pub(crate) const REGISTRY: &[FlagSpec] = &[
     FlagSpec { name: "LARP_SCOPED_COPY_BARRIER", default: false, notes: "opt-in scoped buffer-copy barriers (barriers.rs)" },
     FlagSpec { name: "LARP_HEAP_COALESCE", default: true, notes: "small fed-heap write coalescing (heapfeed.rs)" },
     FlagSpec { name: "LARP_WARM_MANIFEST", default: true, notes: "warm pipeline manifest skipping unasked graphics/mesh blobs already on disk (0/off/false/no disables, verify checks)" },
+    FlagSpec { name: "LARP_BG_ISOLATE", default: false, notes: "opt-in pin background worker threads to non-better cores (E-cores / secondary CCD)" },
 ];
 
 /// Opt-in (`LARP_OPT_ASYNC_WORLD_PSOS=1`, default OFF): skips blocking
@@ -218,6 +219,19 @@ pub(crate) fn opt_fast_draw() -> bool {
         &ON,
         "LARP_OPT_FAST_DRAW",
         "P13 stand fast-path, single decode, per-bind hoist, and PSO-switch root caching",
+    )
+}
+
+/// Opt-in (`LARP_BG_ISOLATE=1`, default OFF): pins background worker threads
+/// to non-gameplay cores (`allowed & !better`, e.g. Intel E-cores or AMD
+/// secondary CCD) when `LARP_CORES=fast` placement is active.
+#[inline]
+pub fn bg_isolate() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_opt_in(
+        &ON,
+        "LARP_BG_ISOLATE",
+        "isolate background workers to E-cores / secondary CCD",
     )
 }
 

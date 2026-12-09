@@ -268,40 +268,10 @@ fn mode() -> Mode {
     })
 }
 
-/// Parses `LARP_BG_ISOLATE`: `1`/`on`/`true`/`yes` enables background worker
-/// isolation; unset, empty, or `0`/`off`/`false`/`no` disables it (trimmed,
-/// ASCII case-insensitive). Unrecognized values warn and fall back to `false`.
-fn parse_bg_isolate(value: Option<&str>) -> bool {
-    let Some(raw) = value else { return false };
-    let v = raw.trim();
-    if v.is_empty()
-        || v == "0"
-        || v.eq_ignore_ascii_case("off")
-        || v.eq_ignore_ascii_case("false")
-        || v.eq_ignore_ascii_case("no")
-    {
-        false
-    } else if v == "1"
-        || v.eq_ignore_ascii_case("on")
-        || v.eq_ignore_ascii_case("true")
-        || v.eq_ignore_ascii_case("yes")
-    {
-        true
-    } else {
-        tracing::warn!(
-            value = raw,
-            "thread placement: LARP_BG_ISOLATE={raw:?} is not a recognized switch \
-             (use 1/on/true/yes or 0/off/false/no); defaulting to off"
-        );
-        false
-    }
-}
-
 /// Whether `LARP_BG_ISOLATE` is enabled (opt-in, default `false`, cached once
-/// at startup).
+/// via [`larp_gpu::perf_flags::bg_isolate`]).
 pub fn bg_isolate_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_bg_isolate(std::env::var("LARP_BG_ISOLATE").ok().as_deref()))
+    larp_gpu::perf_flags::bg_isolate()
 }
 
 /// Reads the mode and, in [`Mode::Fast`], which processors threads are
@@ -450,6 +420,16 @@ enum Side {
     Background,
 }
 
+impl Side {
+    fn label(self) -> &'static str {
+        match self {
+            Side::Title => "title",
+            Side::Layer => "frame",
+            Side::Background => "background",
+        }
+    }
+}
+
 /// Threads bound so far: the title's, the layer's frame threads, background
 /// workers; and binds the host refused.
 static BOUND_THREADS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -462,8 +442,10 @@ fn bind_mask(thread: *mut c_void, mask: usize, side: Side) {
         let error = std::io::Error::last_os_error();
         if BOUND_THREADS[REFUSED_SLOT].fetch_add(1, Relaxed) == 0 {
             tracing::warn!(
+                role = side.label(),
+                mask = listed(mask as u64),
                 error = %error,
-                "thread placement: the host refused to bind a thread; it runs on all of the process's processors"
+                "thread placement: the host refused to bind a thread; keeping its existing affinity"
             );
         }
         return;
@@ -497,6 +479,9 @@ fn frame_thread() {
 /// (`allowed & !better`, e.g. Intel E-cores or AMD secondary CCD) when
 /// `LARP_BG_ISOLATE` is enabled and non-empty; otherwise a no-op.
 pub fn background_thread() {
+    if !bg_isolate_enabled() {
+        return;
+    }
     let Some(mask) = bg_to() else { return };
     bind_mask(current_thread(), mask, Side::Background);
 }
@@ -883,19 +868,5 @@ mod hybrid_cutoff_tests {
             compute_masks(0x0000_FFFF, 0xFFFF_FFFF, false, false),
             Some((0x0000_FFFF, None))
         );
-    }
-
-    #[test]
-    fn parse_bg_isolate_aliases_and_defaults() {
-        assert!(!parse_bg_isolate(None));
-        for off in ["", " ", "0", " 0 ", "off", "OFF", "false", "False", "no", "NO"] {
-            assert!(!parse_bg_isolate(Some(off)), "{off:?} should parse as false");
-        }
-        for on in ["1", " 1 ", "on", "ON", "true", "True", "yes", "YES"] {
-            assert!(parse_bg_isolate(Some(on)), "{on:?} should parse as true");
-        }
-        for unknown in ["2", "maybe", "disabled", "enabled"] {
-            assert!(!parse_bg_isolate(Some(unknown)), "{unknown:?} should fall back to false");
-        }
     }
 }
