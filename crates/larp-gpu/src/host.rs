@@ -186,6 +186,219 @@ fn keep_copy(number: u64, (lease, list): Small) {
     COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list));
 }
 
+/// Generic fail-closed state machine for coalescing multiple pre-submission
+/// graphics-queue command recordings into one command list + single
+/// `ExecuteCommandLists`.
+///
+/// `keep` and `run_post` execute **only** after `execute` succeeds (or, for
+/// non-GPU post actions when no list was opened, when `self.list` is `None`).
+/// If `execute` returns `Err` or the batch is dropped without flushing,
+/// neither `keep` nor any post-execute action runs.
+struct PreSubmitCore<L, H, P> {
+    list: Option<L>,
+    held: Vec<H>,
+    post: Vec<P>,
+}
+
+impl<L, H, P> Default for PreSubmitCore<L, H, P> {
+    fn default() -> Self {
+        Self { list: None, held: Vec::new(), post: Vec::new() }
+    }
+}
+
+impl<L, H, P> PreSubmitCore<L, H, P> {
+    fn open_or_get(&mut self, open: impl FnOnce() -> L) -> &L {
+        self.list.get_or_insert_with(open)
+    }
+
+    fn push_held(&mut self, item: H) {
+        self.held.push(item);
+    }
+
+    fn push_post(&mut self, post: P) {
+        self.post.push(post);
+    }
+
+    fn flush<E>(
+        self,
+        execute: impl FnOnce(&L) -> Result<(), E>,
+        keep: impl FnOnce(L, Vec<H>),
+        mut run_post: impl FnMut(P),
+    ) -> Result<bool, E> {
+        let executed = if let Some(list) = self.list {
+            execute(&list)?;
+            keep(list, self.held);
+            true
+        } else {
+            false
+        };
+        for post in self.post {
+            run_post(post);
+        }
+        Ok(executed)
+    }
+}
+
+/// Deferred post-execute notifications and retirements for [`PreSubmitBatch`].
+/// Each variant holds all referenced upload/texture resources alive until the
+/// coalesced `ExecuteCommandLists` completes, then runs its exact post-execute
+/// side effects in FIFO order.
+enum PreSubmitPost {
+    ObjectUploads(Vec<crate::texevents::ObjectUpload>),
+    Mips {
+        seen: Vec<std::sync::Arc<crate::texevents::Hosted>>,
+        shows: Vec<(u64, std::sync::Arc<crate::texevents::Hosted>)>,
+        buffers: Vec<crate::texevents::UploadBuffer>,
+    },
+    TextureDrain {
+        sent: Vec<std::sync::Arc<crate::texevents::Hosted>>,
+        uploads: Vec<crate::texevents::Upload>,
+        mirrors: Vec<u64>,
+    },
+    TextureFinish,
+    ReadbackRelease {
+        bytes: usize,
+        buffers: Vec<ID3D12Resource>,
+    },
+    ReadbackRetire(Vec<ID3D12Resource>),
+}
+
+/// Stack-local coalescing batch for pre-submission graphics-queue sends inside
+/// [`Host::submit`] (`LARP_OPT_PRE_BATCH`): lazily opens a single
+/// [`Host::small_list`] on first use across `object_send`, `mips_send`,
+/// `texture_drain`, and readback `small_and_heap_send`/`small_send`, then
+/// closes and submits once via [`PreSubmitBatch::flush`].
+#[derive(Default)]
+struct PreSubmitBatch {
+    core: PreSubmitCore<Small, std::sync::Arc<crate::shadow::Shadow>, PreSubmitPost>,
+}
+
+impl PreSubmitBatch {
+    fn open(&mut self, host: &Host, err_msg: &'static str) -> &ID3D12GraphicsCommandList {
+        let (_, list) = self.core.open_or_get(|| {
+            let Some(small) = host.small_list() else {
+                fail(format_args!("{err_msg}"));
+            };
+            crate::cardzones::layer(&small.1, true, "layer: pre-submission sends");
+            small
+        });
+        list
+    }
+
+    fn is_mips_drained(&self, hosted: &crate::texevents::Hosted) -> bool {
+        let ptr = std::ptr::from_ref(hosted);
+        self.core.post.iter().any(|p| match p {
+            PreSubmitPost::Mips { seen, .. } => seen.iter().any(|h| std::ptr::eq(std::sync::Arc::as_ptr(h), ptr)),
+            _ => false,
+        })
+    }
+
+    fn push_held(&mut self, shadow: std::sync::Arc<crate::shadow::Shadow>) {
+        self.core.push_held(shadow);
+    }
+
+    fn push_post(&mut self, post: PreSubmitPost) {
+        self.core.push_post(post);
+    }
+
+    fn flush(self, host: &Host, number: u64) {
+        let _zone = larp_tracy::zone!("submit: pre_batch_flush");
+        let res = self.core.flush(
+            |(_, list)| {
+                crate::cardzones::layer_close(list);
+                // SAFETY: `list` is open on this thread's allocator; all
+                // referenced textures, shadows, and upload buffers are kept
+                // alive by `self.core.held` and `self.core.post` until after
+                // `ExecuteCommandLists` succeeds and are then retired for
+                // submission `number`.
+                unsafe {
+                    crate::submitzones::host(|| -> windows::core::Result<()> {
+                        list.Close()?;
+                        host.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        Ok(())
+                    })
+                }
+            },
+            |small, held| {
+                host.card_sent(crate::queues::GRAPHICS);
+                keep_small(number, small, held);
+            },
+            |post| match post {
+                PreSubmitPost::ObjectUploads(uploads) => {
+                    for u in uploads {
+                        retire(u.buffer);
+                        retire(u.host);
+                    }
+                }
+                PreSubmitPost::Mips { seen, shows, buffers } => {
+                    for h in &seen {
+                        h.drained();
+                    }
+                    for (handle, hosted) in &shows {
+                        hosted.set_sent(number);
+                        crate::texevents::handle_sent(*handle, hosted);
+                    }
+                    if !shows.is_empty() {
+                        let handles: Vec<u64> = shows.iter().map(|(h, _)| *h).collect();
+                        crate::mips::sent_batch(&handles);
+                    }
+                    for buffer in buffers {
+                        retire(buffer);
+                    }
+                    drop(seen);
+                    for (handle, _) in shows {
+                        let slots = crate::texevents::slots_showing(handle);
+                        crate::mips::remade(slots.len() as u64);
+                        for slot in slots {
+                            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+                        }
+                    }
+                }
+                PreSubmitPost::TextureDrain { sent, uploads, mirrors } => {
+                    for h in &sent {
+                        h.set_sent(number);
+                    }
+                    for upload in uploads {
+                        if let Some(buffer) = upload.buffer() {
+                            retire(buffer);
+                        }
+                    }
+                    for handle in mirrors {
+                        crate::descriptor::mirror_now(handle);
+                    }
+                }
+                PreSubmitPost::TextureFinish => {
+                    Host::texture_send_finish();
+                }
+                PreSubmitPost::ReadbackRelease { bytes, buffers } => {
+                    if !buffers.is_empty() {
+                        retire_release(bytes, buffers);
+                    }
+                }
+                PreSubmitPost::ReadbackRetire(buffers) => {
+                    for buffer in buffers {
+                        retire(buffer);
+                    }
+                }
+            },
+        );
+        if let Err(e) = res {
+            fail(format_args!("pre-submission graphics batch could not be sent ({e})"));
+        }
+    }
+}
+
+/// Returns `true` if any key in `dirty` appears as either `(src, dst)` in
+/// `copies`. Used by `Host::card_before` to decide whether `dirty` and
+/// `copies` can safely share one graphics command list without interfering
+/// with D3D12 implicit resource-state decay between the two phases.
+fn keys_overlap(dirty: &[usize], copies: &[(usize, usize)]) -> bool {
+    if dirty.is_empty() || copies.is_empty() {
+        return false;
+    }
+    copies.iter().any(|&(src, dst)| dirty.contains(&src) || dirty.contains(&dst))
+}
+
 /// Copies were sent to the copy queue ([`Host::copy_send`]) that its fence
 /// is not yet signalled behind: signalled where the next host submission's
 /// queue goes behind them ([`Host::behind_copies`]).
@@ -7097,7 +7310,7 @@ impl Host {
     /// Unified path (`LARP_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
     /// `small_send` (non-readback), and `heapfeed` copies into a single
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
-    fn small_and_heap_send(&self, number: u64) {
+    fn small_and_heap_send(&self, number: u64, batch: Option<&mut PreSubmitBatch>) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
         let pieces = crate::pieces::take();
         let owned_all = if crate::shadow::owned_sends_waiting() {
@@ -7222,6 +7435,36 @@ impl Host {
                 .iter()
                 .any(|send| t.names(std::sync::Arc::as_ptr(&send.copy) as usize))
         });
+        if let Some(batch) = batch {
+            let list = batch.open(self, "no host list to send readback objects' bytes up");
+            // SAFETY: `list` is open on this thread's allocator; buffers are
+            // held in `batch` until `flush` executes and retires them for `number`.
+            unsafe {
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                }]);
+                for send in &owned {
+                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                }
+            }
+            let mut retired_up: Vec<ID3D12Resource> = Vec::new();
+            let mut retired_bytes: usize = 0;
+            for send in owned {
+                if send.own_buffer() {
+                    retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                    retired_up.push(send.upload);
+                }
+                batch.push_held(send.copy);
+            }
+            if !retired_up.is_empty() {
+                batch.push_post(PreSubmitPost::ReadbackRelease {
+                    bytes: retired_bytes,
+                    buffers: retired_up,
+                });
+            }
+            return;
+        }
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list to send readback objects' bytes up"));
         };
@@ -7266,7 +7509,7 @@ impl Host {
         keep_small(number, (lease, list), held);
     }
 
-    fn small_send(&self, number: u64) {
+    fn small_send(&self, number: u64, batch: Option<&mut PreSubmitBatch>) {
         let _zone = larp_tracy::zone!("small_send");
         let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
         if owned.is_empty() {
@@ -7301,6 +7544,30 @@ impl Host {
             return;
         }
         self.graphics_send(crate::queues::SEND_READBACK, |t| owned.iter().any(|send| t.names(std::sync::Arc::as_ptr(&send.copy) as usize)));
+        if let Some(batch) = batch {
+            let list = batch.open(self, "no host list to send readback objects' bytes up");
+            // SAFETY: `list` is open on this thread's allocator; buffers are
+            // held in `batch` until `flush` executes and retires them for `number`.
+            unsafe {
+                // What shaders of submissions before wrote, first.
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+                // In the order they were made: a later one holds later bytes.
+                for send in &owned {
+                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                }
+            }
+            let mut retired_up: Vec<ID3D12Resource> = Vec::new();
+            for send in owned {
+                if send.own_buffer() {
+                    retired_up.push(send.upload);
+                }
+                batch.push_held(send.copy);
+            }
+            if !retired_up.is_empty() {
+                batch.push_post(PreSubmitPost::ReadbackRetire(retired_up));
+            }
+            return;
+        }
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list to send readback objects' bytes up"));
         };
@@ -7746,14 +8013,24 @@ impl Host {
     /// (`crate::texevents::hold`); then the held slots whose texture's
     /// copy now runs before every list that may read them, or whose texture
     /// left the registry.
-    fn texture_send(&self, number: u64) {
+    fn texture_send(&self, number: u64, mut batch: Option<&mut PreSubmitBatch>) {
         let _zone = larp_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
-        self.mips_send(number);
+        self.mips_send(number, batch.as_deref_mut());
         if let Some(drained) = crate::texevents::take() {
-            self.texture_drain(number, drained);
+            self.texture_drain(number, drained, batch.as_deref_mut());
         }
+        if let Some(batch) = batch {
+            // Defer `due` flips and `lingered` unbinds until after the
+            // coalesced graphics list executes and calls `set_sent` / `handle_sent`.
+            batch.push_post(PreSubmitPost::TextureFinish);
+        } else {
+            Self::texture_send_finish();
+        }
+    }
+
+    fn texture_send_finish() {
         let due = crate::texevents::due();
         if !due.is_empty() {
             let _zone = larp_tracy::zone!("texture_send: due flips");
@@ -7786,12 +8063,74 @@ impl Host {
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
-    fn texture_drain(&self, number: u64, drained: crate::texevents::Drained) {
+    fn texture_drain(&self, number: u64, drained: crate::texevents::Drained, batch: Option<&mut PreSubmitBatch>) {
         let _zone = larp_tracy::zone!("texture_drain");
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger`).
         for (handle, hosted) in drained.unbind {
             crate::texevents::linger(handle, hosted, number);
+        }
+        if let Some(batch) = batch {
+            let mut sent_hosted: Vec<std::sync::Arc<crate::texevents::Hosted>> = Vec::new();
+            if !drained.uploads.is_empty() {
+                // (Its textures are the title's streamed ones, named by views
+                // in heaps: not tracked per flight.)
+                self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
+                let read = crate::texevents::shader_read();
+                let mut seen = std::collections::BTreeSet::new();
+                let textures: Vec<(&std::sync::Arc<crate::texevents::Hosted>, &ID3D12Resource)> = drained
+                    .uploads
+                    .iter()
+                    .map(|u| &u.hosted)
+                    .filter(|h| seen.insert(std::sync::Arc::as_ptr(*h) as usize))
+                    .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
+                    .collect();
+                let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
+                    .iter()
+                    .filter(|(h, _)| h.ready() || batch.is_mips_drained(h))
+                    .map(|(_, texture)| transition(texture, read, D3D12_RESOURCE_STATE_COPY_DEST))
+                    .collect();
+                let to_read: Vec<D3D12_RESOURCE_BARRIER> =
+                    textures.iter().map(|(_, texture)| transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, read)).collect();
+                sent_hosted = textures.iter().map(|(h, _)| (*h).clone()).collect();
+                let list = batch.open(self, "no host list for the texture events' uploads");
+                // SAFETY: `list` is open on this thread's allocator; textures
+                // and upload buffers stay alive in `PreSubmitPost::TextureDrain`
+                // until after `ExecuteCommandLists` succeeds and retires them.
+                unsafe {
+                    if !to_copy.is_empty() {
+                        list.ResourceBarrier(&to_copy);
+                    }
+                    for upload in &drained.uploads {
+                        let Some((buffer, copies)) = upload.copies() else { continue };
+                        let Some(texture) = upload.hosted.made() else { continue };
+                        for (subresource, footprint) in copies {
+                            let to = D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(texture),
+                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                            };
+                            let from = D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(buffer),
+                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                            };
+                            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                        }
+                    }
+                    if !to_read.is_empty() {
+                        list.ResourceBarrier(&to_read);
+                    }
+                }
+            }
+            if !sent_hosted.is_empty() || !drained.uploads.is_empty() || !drained.mirrors.is_empty() {
+                batch.push_post(PreSubmitPost::TextureDrain {
+                    sent: sent_hosted,
+                    uploads: drained.uploads,
+                    mirrors: drained.mirrors,
+                });
+            }
+            return;
         }
         if !drained.uploads.is_empty() {
             // (Its textures are the title's streamed ones, named by views
@@ -7893,7 +8232,7 @@ impl Host {
     /// showing the handle are made again ([`crate::texevents::hold`] keeps
     /// each on its old texture until the new one's copies run before every
     /// list that can read it).
-    fn mips_send(&self, number: u64) {
+    fn mips_send(&self, number: u64, batch: Option<&mut PreSubmitBatch>) {
         use crate::mips::Op;
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
@@ -7925,6 +8264,83 @@ impl Host {
             }
         }
         self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
+        if let Some(batch) = batch {
+            let list = batch.open(self, "no host list for the mip handles' copies");
+            let mut seen: Vec<Seen> = Vec::new();
+            let mut shows = Vec::new();
+            let mut buffers = Vec::new();
+            // SAFETY: `list` is open on this thread's allocator; textures and
+            // upload buffers stay alive in `PreSubmitPost::Mips` until after
+            // `ExecuteCommandLists` succeeds and retires them.
+            unsafe {
+                let mut barriers = Vec::new();
+                for op in &ops {
+                    match op {
+                        Op::Upload { into, buffer, copies } => {
+                            buffers.push(buffer.clone());
+                            let Some(i) = find(&mut seen, into) else { continue };
+                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                            if !barriers.is_empty() {
+                                list.ResourceBarrier(&std::mem::take(&mut barriers));
+                            }
+                            for &(subresource, footprint) in copies {
+                                let to = D3D12_TEXTURE_COPY_LOCATION {
+                                    pResource: std::mem::transmute_copy(&seen[i].texture),
+                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                                };
+                                let from = D3D12_TEXTURE_COPY_LOCATION {
+                                    pResource: std::mem::transmute_copy(buffer.resource()),
+                                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                                };
+                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                            }
+                        }
+                        Op::Copy { from, into, subresources } => {
+                            let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
+                                continue;
+                            };
+                            move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
+                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                            if !barriers.is_empty() {
+                                list.ResourceBarrier(&std::mem::take(&mut barriers));
+                            }
+                            for &(source, destination) in subresources {
+                                let to = D3D12_TEXTURE_COPY_LOCATION {
+                                    pResource: std::mem::transmute_copy(&seen[i].texture),
+                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: destination },
+                                };
+                                let from = D3D12_TEXTURE_COPY_LOCATION {
+                                    pResource: std::mem::transmute_copy(&seen[f].texture),
+                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: source },
+                                };
+                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                            }
+                        }
+                        Op::Shows { handle, hosted } => {
+                            let _ = find(&mut seen, hosted);
+                            shows.push((*handle, hosted.clone()));
+                        }
+                    }
+                }
+                for i in 0..seen.len() {
+                    let rest = seen[i].hosted.rest();
+                    move_to(&mut seen, i, rest, &mut barriers);
+                }
+                if !barriers.is_empty() {
+                    list.ResourceBarrier(&barriers);
+                }
+            }
+            batch.push_post(PreSubmitPost::Mips {
+                seen: seen.into_iter().map(|s| s.hosted).collect(),
+                shows,
+                buffers,
+            });
+            return;
+        }
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
@@ -8048,7 +8464,7 @@ impl Host {
     /// lists submitted so far left it in to the copy destination layout
     /// where those do not hold a copy's write (`crate::barriers::bracket`),
     /// copies every upload in event order, and takes it back.
-    fn object_send(&self, number: u64) {
+    fn object_send(&self, number: u64, batch: Option<&mut PreSubmitBatch>) {
         let _zone = larp_tracy::zone!("object_send");
         let uploads = crate::texevents::take_objects();
         if uploads.is_empty() {
@@ -8066,6 +8482,33 @@ impl Host {
             let (there, from) = crate::barriers::bracket(&u.host, crate::barriers::ACCESS_COPY_DEST);
             to_copy.extend(there);
             back.extend(from);
+        }
+        if let Some(batch) = batch {
+            let list = batch.open(self, "no host list for the texture events' uploads into texture objects");
+            // SAFETY: `list` is open on this thread's allocator; textures and
+            // upload buffers stay alive in `PreSubmitPost::ObjectUploads` until
+            // after `ExecuteCommandLists` succeeds and retires them.
+            unsafe {
+                crate::barriers::record_textures(list, &to_copy);
+                for u in &uploads {
+                    for &(subresource, footprint) in &u.copies {
+                        let to = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(&u.host.texture),
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                        };
+                        let from = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(u.buffer.resource()),
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                        };
+                        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                    }
+                }
+                crate::barriers::record_textures(list, &back);
+            }
+            batch.push_post(PreSubmitPost::ObjectUploads(uploads));
+            return;
         }
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the texture events' uploads into texture objects"));
@@ -8307,7 +8750,7 @@ impl Host {
     /// `flown`: the submission is sent ahead with [`late`]. Its compare
     /// then stores the hashes it makes (see [`flagged_pieces`] and
     /// `crate::shadow`'s notes on the relay).
-    fn card_before(&self, runs: &[&HostList], flown: bool) -> Option<CardPlan> {
+    fn card_before(&self, runs: &[&HostList], flown: bool, number: u64, pre_batch: bool) -> Option<CardPlan> {
         let _zone = larp_tracy::zone!("card_before: copies in the card's memory up");
         use std::sync::Arc;
         // The ranges this submission's shaders may write, per copy.
@@ -8424,129 +8867,219 @@ impl Host {
             self.behind_copies(crate::queues::GRAPHICS);
         }
         let mut used: Vec<(bool, Prelude)> = Vec::new();
-        if !dirty.is_empty() {
-            let Some(sync) = work.sync.pop().or_else(|| self.own_pair()) else {
-                fail(format_args!("no host list to bring host copies in the card's memory up to date"));
+        // SAFETY: `list` is open on a live allocator; `dirty` and `whole`
+        // shadows and `work`'s root/PSO/differs stay alive until after the
+        // submission finishes.
+        let record_dirty = |list: &ID3D12GraphicsCommandList| unsafe {
+            let copy_ranges = |shadow: &crate::shadow::Shadow, staging: &ID3D12Resource, ranges: &[(usize, usize)]| {
+                for &(a, b) in ranges {
+                    list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                    crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
+                }
+                crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
             };
-            let (allocator, list) = &sync;
-            // SAFETY: the list's last run finished (it ran ahead of a
-            // submission that was waited for, and came back after that);
-            // live buffers, and the ranges lie in them.
-            let recorded = unsafe {
-                (|| -> windows::core::Result<()> {
+            // All copies first, then one barrier, then all passes.
+            let mut barriers = Vec::new();
+            for (shadow, ranges) in &dirty {
+                let Some((staging, before, _)) = shadow.card_sides() else {
+                    continue;
+                };
+                copy_ranges(shadow, staging, ranges);
+                if before.is_some() && !ranges.is_empty() {
+                    barriers.push(transition(
+                        &shadow.buffer,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    ));
+                }
+            }
+            if !barriers.is_empty() {
+                list.ResourceBarrier(&barriers);
+            }
+            for (shadow, ranges) in &dirty {
+                let Some((_, before, size)) = shadow.card_sides() else {
+                    continue;
+                };
+                let Some(before) = before else {
+                    continue;
+                };
+                // No twin (it cost the card the copy's size again,
+                // 399 MB in one run): `before` holds a 128-bit hash
+                // of each 64 KiB piece. The pieces just sent up are
+                // hashed again, all of them the first time; the
+                // compare after the lists hashes the declared
+                // pieces and flags those whose hash is another.
+                list.SetComputeRootSignature(&work.root);
+                list.SetPipelineState(&work.pso);
+                list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
+                    vec![shadow.card_run(0, usize::MAX)]
+                } else {
+                    ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
+                };
+                CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
+                for run in runs {
+                    let constants = [run.first, run.skew, size as u32, run.pieces, 0, 0];
+                    list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                    list.Dispatch(run.pieces, 1, 1);
+                }
+            }
+        };
+        // SAFETY: `list` is open on a live allocator; `copies` buffers stay
+        // alive in `plan._synced` until the flight lands, and ranges were
+        // validated when planned.
+        let record_copies = |list: &ID3D12GraphicsCommandList| unsafe {
+            for c in &copies {
+                list.CopyBufferRegion(&c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
+            }
+        };
+        if pre_batch {
+            let dirty_keys: Vec<usize> = dirty.iter().map(|(s, _)| Arc::as_ptr(s) as usize).collect();
+            let copy_keys: Vec<(usize, usize)> = copies
+                .iter()
+                .map(|c| (Arc::as_ptr(&c.src) as usize, Arc::as_ptr(&c.dst) as usize))
+                .collect();
+            let coalesce_dirty_and_copies =
+                !dirty.is_empty() && !copies.is_empty() && !keys_overlap(&dirty_keys, &copy_keys);
+            if coalesce_dirty_and_copies {
+                let Some((lease, list)) = self.small_list() else {
+                    fail(format_args!("no host list to bring host copies in the card's memory up to date"));
+                };
+                crate::cardzones::layer(&list, true, "layer: card copies brought up to date");
+                record_dirty(&list);
+                record_copies(&list);
+                crate::cardzones::layer_close(&list);
+                // SAFETY: `list` is open on this thread's allocator; buffers
+                // stay alive in `plan._synced` until submission `number` finishes.
+                let recorded = unsafe {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
-                        allocator.Reset()?;
-                        list.Reset(allocator, None)
-                    })?;
-                    crate::cardzones::layer(list, true, "layer: card copies brought up to date");
-                    let copies = |shadow: &crate::shadow::Shadow, staging: &ID3D12Resource, ranges: &[(usize, usize)]| {
-                        for &(a, b) in ranges {
-                            list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
-                            crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
-                        }
-                        crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+                        list.Close()?;
+                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        Ok(())
+                    })
+                };
+                if let Err(e) = recorded {
+                    fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
+                }
+                self.card_sent(crate::queues::GRAPHICS);
+                keep_small(number, (lease, list), Vec::new());
+            } else {
+                if !dirty.is_empty() {
+                    let Some((lease, list)) = self.small_list() else {
+                        fail(format_args!("no host list to bring host copies in the card's memory up to date"));
                     };
-                    // All copies first, then one barrier, then all passes.
-                    let mut barriers = Vec::new();
-                    for (shadow, ranges) in &dirty {
-                        let Some((staging, before, _)) = shadow.card_sides() else {
-                            continue;
-                        };
-                        copies(shadow, staging, ranges);
-                        if before.is_some() && !ranges.is_empty() {
-                            barriers.push(transition(
-                                &shadow.buffer,
-                                D3D12_RESOURCE_STATE_COPY_DEST,
-                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                            ));
-                        }
+                    crate::cardzones::layer(&list, true, "layer: card copies brought up to date");
+                    record_dirty(&list);
+                    crate::cardzones::layer_close(&list);
+                    // SAFETY: `list` is open on this thread's allocator; buffers
+                    // stay alive in `plan._synced` until submission `number` finishes.
+                    let recorded = unsafe {
+                        crate::submitzones::host(|| -> windows::core::Result<()> {
+                            list.Close()?;
+                            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                            Ok(())
+                        })
+                    };
+                    if let Err(e) = recorded {
+                        fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
                     }
-                    if !barriers.is_empty() {
-                        list.ResourceBarrier(&barriers);
+                    self.card_sent(crate::queues::GRAPHICS);
+                    keep_small(number, (lease, list), Vec::new());
+                }
+                if !copies.is_empty() {
+                    let Some((lease, list)) = self.small_list() else {
+                        fail(format_args!("no host list for copies between host copies on the card"));
+                    };
+                    crate::cardzones::layer(&list, true, "layer: copies between card copies");
+                    record_copies(&list);
+                    crate::cardzones::layer_close(&list);
+                    // SAFETY: `list` is open on this thread's allocator; buffers
+                    // stay alive in `plan._synced` until submission `number` finishes.
+                    let recorded = unsafe {
+                        crate::submitzones::host(|| -> windows::core::Result<()> {
+                            list.Close()?;
+                            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                            Ok(())
+                        })
+                    };
+                    if let Err(e) = recorded {
+                        fail(format_args!("copies between host copies on the card could not be sent ({e})"));
                     }
-                    for (shadow, ranges) in &dirty {
-                        let Some((_, before, size)) = shadow.card_sides() else {
-                            continue;
-                        };
-                        let Some(before) = before else {
-                            continue;
-                        };
-                        // No twin (it cost the card the copy's size again,
-                        // 399 MB in one run): `before` holds a 128-bit hash
-                        // of each 64 KiB piece. The pieces just sent up are
-                        // hashed again, all of them the first time; the
-                        // compare after the lists hashes the declared
-                        // pieces and flags those whose hash is another.
-                        list.SetComputeRootSignature(&work.root);
-                        list.SetPipelineState(&work.pso);
-                        list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                        let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
-                            vec![shadow.card_run(0, usize::MAX)]
-                        } else {
-                            ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
-                        };
-                        CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                        CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
-                        for run in runs {
-                            let constants = [run.first, run.skew, size as u32, run.pieces, 0, 0];
-                            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-                            list.Dispatch(run.pieces, 1, 1);
-                        }
-                    }
-                    crate::cardzones::layer_close(list);
-                    crate::submitzones::host(|| -> windows::core::Result<()> {
-                        list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                        Ok(())
-                    })?;
-                    Ok(())
-                })()
-            };
-            if let Err(e) = recorded {
-                fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
+                    self.card_sent(crate::queues::GRAPHICS);
+                    keep_small(number, (lease, list), Vec::new());
+                }
             }
-            self.card_sent(crate::queues::GRAPHICS);
-            used.push((false, sync));
-        }
-        // Behind the send-up, in a list of their own (every buffer starts
-        // it in the common state and is in one state there: a copy's
-        // source, or its destination): the copies between host copies,
-        // behind the flights' shader writes (the graphics queue's by its
-        // order, the compute queue's by the wait above), ahead of the
-        // submission's lists.
-        if !copies.is_empty() {
-            let Some(sync) = work.sync.pop().or_else(|| self.own_pair()) else {
-                fail(format_args!("no host list for copies between host copies on the card"));
-            };
-            let (allocator, list) = &sync;
-            // SAFETY: as for the send-up's list; the ranges lie in the
-            // buffers (checked when they were planned).
-            let recorded = unsafe {
-                (|| -> windows::core::Result<()> {
-                    crate::submitzones::host(|| -> windows::core::Result<()> {
-                        allocator.Reset()?;
-                        list.Reset(allocator, None)
-                    })?;
-                    crate::cardzones::layer(list, true, "layer: copies between card copies");
-                    for c in &copies {
-                        list.CopyBufferRegion(&c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
-                    }
-                    crate::cardzones::layer_close(list);
-                    crate::submitzones::host(|| -> windows::core::Result<()> {
-                        list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+        } else {
+            if !dirty.is_empty() {
+                let Some(sync) = work.sync.pop().or_else(|| self.own_pair()) else {
+                    fail(format_args!("no host list to bring host copies in the card's memory up to date"));
+                };
+                let (allocator, list) = &sync;
+                // SAFETY: the list's last run finished (it ran ahead of a
+                // submission that was waited for, and came back after that);
+                // live buffers, and the ranges lie in them.
+                let recorded = unsafe {
+                    (|| -> windows::core::Result<()> {
+                        crate::submitzones::host(|| -> windows::core::Result<()> {
+                            allocator.Reset()?;
+                            list.Reset(allocator, None)
+                        })?;
+                        crate::cardzones::layer(list, true, "layer: card copies brought up to date");
+                        record_dirty(list);
+                        crate::cardzones::layer_close(list);
+                        crate::submitzones::host(|| -> windows::core::Result<()> {
+                            list.Close()?;
+                            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                            Ok(())
+                        })?;
                         Ok(())
-                    })?;
-                    Ok(())
-                })()
-            };
-            if let Err(e) = recorded {
-                fail(format_args!("copies between host copies on the card could not be sent ({e})"));
+                    })()
+                };
+                if let Err(e) = recorded {
+                    fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
+                }
+                self.card_sent(crate::queues::GRAPHICS);
+                used.push((false, sync));
             }
-            self.card_sent(crate::queues::GRAPHICS);
-            used.push((false, sync));
+            // Behind the send-up, in a list of their own (every buffer starts
+            // it in the common state and is in one state there: a copy's
+            // source, or its destination): the copies between host copies,
+            // behind the flights' shader writes (the graphics queue's by its
+            // order, the compute queue's by the wait above), ahead of the
+            // submission's lists.
+            if !copies.is_empty() {
+                let Some(sync) = work.sync.pop().or_else(|| self.own_pair()) else {
+                    fail(format_args!("no host list for copies between host copies on the card"));
+                };
+                let (allocator, list) = &sync;
+                // SAFETY: as for the send-up's list; the ranges lie in the
+                // buffers (checked when they were planned).
+                let recorded = unsafe {
+                    (|| -> windows::core::Result<()> {
+                        crate::submitzones::host(|| -> windows::core::Result<()> {
+                            allocator.Reset()?;
+                            list.Reset(allocator, None)
+                        })?;
+                        crate::cardzones::layer(list, true, "layer: copies between card copies");
+                        record_copies(list);
+                        crate::cardzones::layer_close(list);
+                        crate::submitzones::host(|| -> windows::core::Result<()> {
+                            list.Close()?;
+                            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                            Ok(())
+                        })?;
+                        Ok(())
+                    })()
+                };
+                if let Err(e) = recorded {
+                    fail(format_args!("copies between host copies on the card could not be sent ({e})"));
+                }
+                self.card_sent(crate::queues::GRAPHICS);
+                used.push((false, sync));
+            }
         }
         // The copies' buffers live until the flight lands.
         let held: Vec<Arc<crate::shadow::Shadow>> = copies.into_iter().flat_map(|c| [c.src, c.dst]).collect();
@@ -8593,17 +9126,10 @@ impl Host {
         }
         work.taken = at;
         if plan.ranges.iter().any(|r| r.compared) {
-            let Some(check) = work.check.pop().or_else(|| self.own_pair()) else {
-                fail(format_args!("no host list for the compare of host copies in the card's memory"));
-            };
-            let (allocator, list) = &check;
-            // SAFETY: the list's last run finished (its submission was
-            // waited for, and it came back after that); live buffers; the
-            // compare's own root signature.
-            let recorded = unsafe {
-                (|| -> windows::core::Result<ID3D12CommandList> {
-                    allocator.Reset()?;
-                    list.Reset(allocator, None)?;
+            let record_check = |list: &ID3D12GraphicsCommandList, plan: &mut CardPlan| -> windows::core::Result<ID3D12CommandList> {
+                // SAFETY: `list` is open on a live allocator; buffers and root
+                // signatures stay alive until after submission `number` finishes.
+                unsafe {
                     crate::cardzones::layer(list, false, "layer: compare of card copies");
                     // What the submission's shaders wrote, first.
                     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
@@ -8667,13 +9193,35 @@ impl Host {
                     crate::cardzones::layer_close(list);
                     list.Close()?;
                     list.cast()
-                })()
+                }
             };
-            match recorded {
-                Ok(list) => plan.check = Some(list),
-                Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
+            if pre_batch {
+                let Some((lease, list)) = self.small_list() else {
+                    fail(format_args!("no host list for the compare of host copies in the card's memory"));
+                };
+                match record_check(&list, &mut plan) {
+                    Ok(cmd) => {
+                        plan.check = Some(cmd);
+                        keep_small(number, (lease, list), Vec::new());
+                    }
+                    Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
+                }
+            } else {
+                let Some(check) = work.check.pop().or_else(|| self.own_pair()) else {
+                    fail(format_args!("no host list for the compare of host copies in the card's memory"));
+                };
+                let (allocator, list) = &check;
+                // SAFETY: the list's last run finished (its submission was
+                // waited for, and it came back after that).
+                let reset = unsafe {
+                    allocator.Reset().and_then(|()| list.Reset(allocator, None))
+                };
+                match reset.and_then(|()| record_check(list, &mut plan)) {
+                    Ok(list) => plan.check = Some(list),
+                    Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
+                }
+                plan.lists.push((true, check));
             }
-            plan.lists.push((true, check));
         }
         work.out += 1;
         Some(plan)
@@ -9991,6 +10539,8 @@ impl Host {
         // Diagnostics: the phases of the submission (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         let hitch_on = present::hitch_collecting();
+        let pre_batch = crate::perf_flags::opt_pre_batch();
+        let mut pre = pre_batch.then(PreSubmitBatch::default);
         let t_heap = hitch_on.then(std::time::Instant::now);
         // Resolve any deferred heap-pass tickets before taking `self.submitted`
         // so waiting on an in-flight heap pass never stalls other submissions.
@@ -10102,7 +10652,7 @@ impl Host {
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
-        self.object_send(this_submission);
+        self.object_send(this_submission, pre.as_mut());
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -10325,7 +10875,7 @@ impl Host {
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         let t_tex = hitch_on.then(std::time::Instant::now);
-        self.texture_send(this_submission);
+        self.texture_send(this_submission, pre.as_mut());
         if let Some(t) = t_tex {
             present::hitch_add(present::HITCH_TEX_SEND, t.elapsed().as_micros() as u64);
         }
@@ -10369,10 +10919,10 @@ impl Host {
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         if copy_batch {
-            self.small_and_heap_send(this_submission);
+            self.small_and_heap_send(this_submission, pre.as_mut());
         } else {
             if crate::shadow::owned_sends_waiting() {
-                self.small_send(this_submission);
+                self.small_send(this_submission, pre.as_mut());
             }
             // The fed heap's copies (`crate::heapfeed`), whichever threads
             // queued them: to the copy queue, and this submission's lists behind
@@ -10380,6 +10930,9 @@ impl Host {
             if crate::heapfeed::queued() {
                 crate::heapfeed::send(self, this_submission);
             }
+        }
+        if let Some(batch) = pre.take() {
+            batch.flush(self, this_submission);
         }
         if crate::heapfeed::take_incomplete() {
             // Staging allocation failed partway and left unflushed writes in
@@ -10396,7 +10949,7 @@ impl Host {
         // graphics queue ahead of them.
         crate::sparse::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
-        let card = self.card_before(runs, flown);
+        let card = self.card_before(runs, flown, this_submission, pre_batch);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -12922,5 +13475,159 @@ mod sent_once_tests {
             operations(false),
             ["mark graphics send", "update tile mappings"]
         );
+    }
+
+    #[test]
+    fn pre_batch_empty_is_noop() {
+        let batch: super::PreSubmitCore<u32, u32, &'static str> = super::PreSubmitCore::default();
+        let mut executed = 0usize;
+        let mut kept = 0usize;
+        let mut posts = Vec::new();
+        let ran = batch
+            .flush(
+                |_| -> Result<(), &'static str> {
+                    executed += 1;
+                    Ok(())
+                },
+                |_, _| kept += 1,
+                |p| posts.push(p),
+            )
+            .expect("empty batch flush should succeed");
+        assert!(!ran);
+        assert_eq!(executed, 0);
+        assert_eq!(kept, 0);
+        assert!(posts.is_empty());
+    }
+
+    #[test]
+    fn pre_batch_non_gpu_post_runs_without_opening_list() {
+        let mut batch: super::PreSubmitCore<u32, u32, &'static str> = super::PreSubmitCore::default();
+        batch.push_post("mirrors");
+        batch.push_post("texture_finish");
+        let mut executed = 0usize;
+        let mut kept = 0usize;
+        let mut posts = Vec::new();
+        let ran = batch
+            .flush(
+                |_| -> Result<(), &'static str> {
+                    executed += 1;
+                    Ok(())
+                },
+                |_, _| kept += 1,
+                |p| posts.push(p),
+            )
+            .expect("non-GPU post flush should succeed");
+        assert!(!ran);
+        assert_eq!(executed, 0);
+        assert_eq!(kept, 0);
+        assert_eq!(posts, ["mirrors", "texture_finish"]);
+    }
+
+    #[test]
+    fn pre_batch_coalesces_steps_in_order() {
+        let mut batch: super::PreSubmitCore<std::cell::RefCell<Vec<&'static str>>, u32, &'static str> =
+            super::PreSubmitCore::default();
+        let mut opens = 0usize;
+        let events: std::cell::RefCell<Vec<&'static str>> = std::cell::RefCell::new(Vec::new());
+
+        for (step, post) in [
+            ("object_send", "post:object_send"),
+            ("mips_send", "post:mips_send"),
+            ("texture_drain", "post:texture_drain"),
+            ("small_and_heap_send", "post:small_and_heap_send"),
+        ] {
+            let list = batch.open_or_get(|| {
+                opens += 1;
+                std::cell::RefCell::new(Vec::new())
+            });
+            list.borrow_mut().push(step);
+            batch.push_post(post);
+        }
+        batch.push_held(42);
+        batch.push_held(99);
+
+        let mut recorded_in_exec = Vec::new();
+        let mut kept_held = Vec::new();
+        let ran = batch
+            .flush(
+                |list| -> Result<(), &'static str> {
+                    events.borrow_mut().push("execute");
+                    recorded_in_exec = list.borrow().clone();
+                    Ok(())
+                },
+                |_list, held| {
+                    events.borrow_mut().push("keep");
+                    kept_held = held;
+                },
+                |post| events.borrow_mut().push(post),
+            )
+            .expect("coalesced flush should succeed");
+
+        assert!(ran);
+        assert_eq!(opens, 1, "all 4 steps must share one lazily opened list");
+        assert_eq!(
+            recorded_in_exec,
+            ["object_send", "mips_send", "texture_drain", "small_and_heap_send"]
+        );
+        assert_eq!(kept_held, [42, 99]);
+        assert_eq!(
+            *events.borrow(),
+            [
+                "execute",
+                "keep",
+                "post:object_send",
+                "post:mips_send",
+                "post:texture_drain",
+                "post:small_and_heap_send",
+            ]
+        );
+    }
+
+    #[test]
+    fn pre_batch_fail_closed_on_execute_error() {
+        let mut batch: super::PreSubmitCore<u32, u32, &'static str> = super::PreSubmitCore::default();
+        let _ = batch.open_or_get(|| 7);
+        batch.push_held(1);
+        batch.push_post("mips:set_sent");
+        batch.push_post("tex:set_sent");
+        batch.push_post("tex:finish");
+
+        let mut kept = false;
+        let mut posts_run = 0usize;
+        let err = batch
+            .flush(
+                |_| -> Result<(), &'static str> { Err("DXGI_ERROR_DEVICE_REMOVED") },
+                |_, _| kept = true,
+                |_| posts_run += 1,
+            )
+            .expect_err("execute error must propagate");
+
+        assert_eq!(err, "DXGI_ERROR_DEVICE_REMOVED");
+        assert!(!kept, "failed command list must never be pooled");
+        assert_eq!(posts_run, 0, "post-execute notifications must not fire on error");
+    }
+
+    #[test]
+    fn pre_batch_fail_closed_on_drop_without_flush() {
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let mut batch: super::PreSubmitCore<u32, u32, Box<dyn FnOnce()>> = super::PreSubmitCore::default();
+            let _ = batch.open_or_get(|| 1);
+            let f = fired.clone();
+            batch.push_post(Box::new(move || {
+                f.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }));
+            // Dropped without calling `flush`.
+        }
+        assert_eq!(fired.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn card_before_keys_overlap_detection() {
+        assert!(!super::keys_overlap(&[], &[(1, 2)]));
+        assert!(!super::keys_overlap(&[1, 2], &[]));
+        assert!(!super::keys_overlap(&[1, 2], &[(3, 4), (5, 6)]));
+        assert!(super::keys_overlap(&[1, 2], &[(2, 4)]));
+        assert!(super::keys_overlap(&[1, 2], &[(3, 1)]));
     }
 }

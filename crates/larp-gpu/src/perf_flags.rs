@@ -134,6 +134,7 @@ pub(crate) const REGISTRY: &[FlagSpec] = &[
     FlagSpec { name: "LARP_HEAP_COALESCE", default: true, notes: "small fed-heap write coalescing (heapfeed.rs)" },
     FlagSpec { name: "LARP_WARM_MANIFEST", default: true, notes: "warm pipeline manifest skipping unasked graphics/mesh blobs already on disk (0/off/false/no disables, verify checks)" },
     FlagSpec { name: "LARP_BG_ISOLATE", default: false, notes: "opt-in pin background worker threads to non-better cores (E-cores / secondary CCD)" },
+    FlagSpec { name: "LARP_OPT_PRE_BATCH", default: true, notes: "coalesce pre-submission graphics copy lists + async allocator reset in card_before" },
 ];
 
 /// Opt-in (`LARP_OPT_ASYNC_WORLD_PSOS=1`, default OFF): skips blocking
@@ -232,6 +233,21 @@ pub fn bg_isolate() -> bool {
         &ON,
         "LARP_BG_ISOLATE",
         "isolate background workers to E-cores / secondary CCD",
+    )
+}
+
+/// Default ON (`LARP_OPT_PRE_BATCH=0` disables): coalesces pre-submission
+/// graphics-queue copy/upload lists (`object_send`, `mips_send`,
+/// `texture_drain`, and readback `small_and_heap_send`/`small_send`) into one
+/// shared `small_list()` + `ExecuteCommandLists`, and replaces inline
+/// `allocator.Reset()` in `card_before` with async-reset `small_list()` leases.
+#[inline]
+pub fn opt_pre_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_PRE_BATCH",
+        "pre-submission graphics copy-list coalescing + async card_before reset",
     )
 }
 
