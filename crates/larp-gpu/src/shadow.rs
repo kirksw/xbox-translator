@@ -100,8 +100,12 @@ pub(crate) struct Shadow {
     seen: AtomicU64,
     /// Serializes concurrent [`owned_upload`] calls for this same `Shadow` so
     /// `OWNED_SENDS` can be released during `read_title` without allowing two
-    /// uploads of the same buffer to reorder.
-    upload_lock: Mutex<()>,
+    /// uploads of the same buffer to reorder. For large CPU-write-only buffer
+    /// objects repeatedly uploaded via `objects_written_batch` (open-locked
+    /// rings), also holds the last uploaded CPU snapshot so subsequent uploads
+    /// diff with AVX2 `changed_runs` and only copy dirty spans to WC staging
+    /// and the GPU copy queue.
+    upload_lock: Mutex<Option<Vec<u8>>>,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
     /// `buffer` is in the card's memory and `data` maps it there
@@ -1898,7 +1902,7 @@ impl Shadow {
             },
             card: None,
             seen: AtomicU64::new(u64::MAX),
-            upload_lock: Mutex::new(()),
+            upload_lock: Mutex::new(None),
             window: false,
             mapped: false,
             owned: false,
@@ -3716,9 +3720,12 @@ pub(crate) fn objects_written_batch(
                     .and_then(|(_, e)| e.shadow.clone())
                     .filter(|s| s.uploaded.is_some())
             },
-            |object, shadow| {
-                owned_upload(&shadow, Upload::Written);
-                on_sent(object.len as u64);
+            |_object, shadow| {
+                if let Some(queued) = owned_upload_open(&shadow)
+                    && queued > 0
+                {
+                    on_sent(queued);
+                }
             },
         );
     });
@@ -3869,16 +3876,27 @@ pub(crate) struct OwnedSend {
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
+    pub(crate) dst_offset: u64,
     pub(crate) len: u64,
+    /// Non-zero when `upload` is a dedicated buffer (not from a staging arena)
+    /// and this `OwnedSend` is the owning entry responsible for retiring it
+    /// with its full allocation size.
+    own_bytes: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
-    /// a buffer of its own, which the caller retires once it is on the queue.
+    /// a buffer of its own or non-final slices sharing one cut piece.
     arena: Option<usize>,
 }
 
 impl OwnedSend {
     /// Whether `upload` is a buffer of its own (retired by the caller).
     pub(crate) fn own_buffer(&self) -> bool {
-        self.arena.is_none()
+        self.own_bytes > 0
+    }
+
+    /// Full byte size of the dedicated upload buffer to charge on retirement
+    /// (`0` for arena-backed or non-owning slices).
+    pub(crate) fn own_bytes(&self) -> u64 {
+        self.own_bytes
     }
 }
 
@@ -3947,17 +3965,179 @@ fn first_sends(
 /// queued in one section of [`OWNED_SENDS`]: a later upload holds later
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
-fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
-    let _zone = larp_tracy::zone!("shadow: owned_upload");
-    // Serialize concurrent uploads of the *same* `Shadow` so a later copy
-    // always reads later bytes and queues after an earlier one, while letting
-    // uploads of *different* shadows run `read_title` in parallel outside
-    // `OWNED_SENDS` (lock order: `shadow.upload_lock` -> `OWNED_SENDS`).
-    let _per_shadow = shadow.upload_lock.lock().unwrap_or_else(|e| e.into_inner());
+/// Minimum and maximum buffer sizes eligible for CPU-snapshot diffing on
+/// open-locked `bufobj::Object` uploads (`objects_written_batch`).
+const DIFF_MIN_BYTES: u64 = 64 << 10;
+const DIFF_MAX_BYTES: u64 = 16 << 20;
+/// Coalesce adjacent dirty runs separated by at most this many unchanged bytes
+/// so sparse ring writes emit a few contiguous `CopyBufferRegion`s.
+const DIFF_MERGE_GAP: usize = 256;
+/// Maximum number of coalesced dirty runs before falling back to a single full
+/// upload (bounds `OWNED_SENDS` lock hold and `CopyBufferRegion` count).
+const DIFF_MAX_RUNS: usize = 64;
+
+/// Rounds a dedicated upload buffer's byte count up to the 64 KiB placed-heap
+/// alignment so `retire_release` charges match actual backing consumption.
+fn round_dedicated_bytes(len: u64) -> u64 {
+    len.saturating_add(65_535) & !65_535
+}
+
+/// Pushes `[start..end)` into `runs` with inline gap coalescing (`<= max_gap`),
+/// returning `false` if `runs.len()` exceeds `max_runs` or `total` reaches
+/// `max_bytes` (triggering immediate full-upload fallback).
+#[inline]
+fn push_coalesced_run(
+    runs: &mut Vec<(usize, usize)>,
+    total: &mut usize,
+    start: usize,
+    end: usize,
+    max_gap: usize,
+    max_runs: usize,
+    max_bytes: usize,
+) -> bool {
+    if end <= start {
+        return true;
+    }
+    if let Some(last) = runs.last_mut() {
+        let last_end = last.0 + last.1;
+        if start <= last_end.saturating_add(max_gap) {
+            let new_end = end.max(last_end);
+            *total += new_end - last_end;
+            last.1 = new_end - last.0;
+            return *total < max_bytes;
+        }
+    }
+    if runs.len() >= max_runs {
+        return false;
+    }
+    let len = end - start;
+    *total += len;
+    if *total >= max_bytes {
+        return false;
+    }
+    runs.push((start, len));
+    true
+}
+
+fn diff_dirty_runs_scalar(
+    now: &[u8],
+    was: &[u8],
+    max_gap: usize,
+    max_runs: usize,
+    max_bytes: usize,
+) -> Option<(Vec<(usize, usize)>, usize)> {
+    let n = now.len().min(was.len());
+    let mut runs = Vec::with_capacity(max_runs.min(16));
+    let mut total = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
+            i += 8;
+        }
+        while i < n && now[i] == was[i] {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let start = i;
+        while i + 8 <= n && now[i..i + 8] != was[i..i + 8] {
+            i += 8;
+        }
+        while i < n && now[i] != was[i] {
+            i += 1;
+        }
+        if !push_coalesced_run(&mut runs, &mut total, start, i, max_gap, max_runs, max_bytes) {
+            return None;
+        }
+    }
+    Some((runs, total))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn diff_dirty_runs_avx2(
+    now: &[u8],
+    was: &[u8],
+    max_gap: usize,
+    max_runs: usize,
+    max_bytes: usize,
+) -> Option<(Vec<(usize, usize)>, usize)> {
+    use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
+
+    let n = now.len().min(was.len());
+    let now_ptr = now.as_ptr();
+    let was_ptr = was.as_ptr();
+    let mut runs = Vec::with_capacity(max_runs.min(16));
+    let mut total = 0usize;
+    let mut i = 0usize;
+
+    while i < n {
+        while i + 32 <= n {
+            // SAFETY: `i + 32 <= n <= now.len(), was.len()`; unaligned 32-byte loads.
+            let mask = unsafe {
+                let a = _mm256_loadu_si256(now_ptr.add(i) as *const __m256i);
+                let b = _mm256_loadu_si256(was_ptr.add(i) as *const __m256i);
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
+            };
+            if mask == u32::MAX {
+                i += 32;
+                continue;
+            }
+            let diff = !mask;
+            let first = diff.trailing_zeros() as usize;
+            let last = 32 - diff.leading_zeros() as usize;
+            if !push_coalesced_run(&mut runs, &mut total, i + first, i + last, max_gap, max_runs, max_bytes) {
+                return None;
+            }
+            i += 32;
+        }
+        while i < n {
+            if now[i] == was[i] {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < n && now[i] != was[i] {
+                i += 1;
+            }
+            if !push_coalesced_run(&mut runs, &mut total, start, i, max_gap, max_runs, max_bytes) {
+                return None;
+            }
+        }
+    }
+    Some((runs, total))
+}
+
+/// Streams `(offset, len)` dirty runs between `now` and `was`, coalescing gaps
+/// `<= max_gap` inline. Returns `None` immediately (without allocating an
+/// unbounded run list) if the number of coalesced runs exceeds `max_runs` or
+/// total dirty bytes reach `max_bytes`.
+fn diff_dirty_runs_bounded(
+    now: &[u8],
+    was: &[u8],
+    max_gap: usize,
+    max_runs: usize,
+    max_bytes: usize,
+) -> Option<(Vec<(usize, usize)>, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if now.len().min(was.len()) >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime AVX2 feature check succeeded above.
+            return unsafe { diff_dirty_runs_avx2(now, was, max_gap, max_runs, max_bytes) };
+        }
+    }
+    diff_dirty_runs_scalar(now, was, max_gap, max_runs, max_bytes)
+}
+
+/// Cuts a staging piece of `len` bytes from `OWNED_SENDS`, releasing the lock
+/// across `Want::make()`. Returns `None` on allocation failure after calling
+/// `no_upload(shadow)`.
+fn cut_owned_piece(shadow: &Shadow, len: u64) -> Option<crate::staging::Piece> {
     let mut made: Option<crate::staging::Made> = None;
-    let piece = loop {
+    loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-        match sends.staging.cut_from(shadow.len, &mut made) {
+        match sends.staging.cut_from(len, &mut made) {
             Ok(piece) => {
                 // `piece` owns an exclusive `[offset..offset+len)` slice whose
                 // arena has `waiting >= 1` until `owned_sends()` drains our
@@ -3965,7 +4145,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
                 // the `read_title` copy.
                 drop(sends);
                 drop(made);
-                break piece;
+                return Some(piece);
             }
             Err(want) => {
                 drop(sends);
@@ -3974,17 +4154,191 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
                     Some(m) => made = Some(m),
                     None => {
                         no_upload(shadow);
-                        return;
+                        return None;
                     }
                 }
             }
         }
-    };
+    }
+}
+
+/// [`owned_upload`] for `objects_written_batch` (open-locked `bufobj::Object`
+/// submissions): primes and reuses a CPU-side snapshot for large buffers
+/// (`64 KiB..=16 MiB`) so only AVX2-diffed dirty spans are copied to WC
+/// staging and the GPU copy queue. Returns `Some(queued_bytes)` on success
+/// (`Some(0)` if unchanged) or `None` on staging allocation failure.
+fn owned_upload_open(shadow: &Arc<Shadow>) -> Option<u64> {
+    owned_upload_inner(shadow, Upload::Written, true)
+}
+
+fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    let _ = owned_upload_inner(shadow, why, false);
+}
+
+fn owned_upload_inner(shadow: &Arc<Shadow>, why: Upload, prime_diff: bool) -> Option<u64> {
+    let _zone = larp_tracy::zone!("shadow: owned_upload");
+    // Serialize concurrent uploads of the *same* `Shadow` so a later copy
+    // always reads later bytes and queues after an earlier one, while letting
+    // uploads of *different* shadows run `read_title` in parallel outside
+    // `OWNED_SENDS` (lock order: `shadow.upload_lock` -> `OWNED_SENDS`).
+    let mut diff_state = shadow.upload_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let diff_eligible = shadow.uploaded.is_some()
+        && matches!(why, Upload::Written)
+        && shadow.len >= DIFF_MIN_BYTES
+        && shadow.len <= DIFF_MAX_BYTES;
+    if diff_eligible && (diff_state.is_some() || prime_diff) {
+        return owned_upload_diff(shadow, why, &mut diff_state);
+    }
+    // Non-diff upload on a shadow that previously had a diff snapshot: drop
+    // the snapshot so no future diff can compare against stale bytes.
+    *diff_state = None;
+    let piece = cut_owned_piece(shadow, shadow.len)?;
     copy_owned_piece(&piece, shadow, why);
     let crate::staging::Piece { buffer: upload, offset, arena, .. } = piece;
+    let own_bytes = if arena.is_none() { round_dedicated_bytes(shadow.len) } else { 0 };
     let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len: shadow.len, arena });
+    sends.sends.push(OwnedSend {
+        copy: shadow.clone(),
+        upload,
+        offset,
+        dst_offset: 0,
+        len: shadow.len,
+        own_bytes,
+        arena,
+    });
     OWNED_WAITING.store(true, Ordering::Release);
+    Some(shadow.len)
+}
+
+/// Diff-accelerated upload for large CPU-write-only `bufobj::Object` shadows
+/// (`shadow.upload_lock` held by caller). Reads title memory into a cached TLS
+/// scratch buffer, streams AVX2 dirty runs against `last_sent`, and only
+/// copies bounded coalesced dirty spans into WC staging and `OWNED_SENDS`.
+fn owned_upload_diff(shadow: &Arc<Shadow>, why: Upload, diff_state: &mut Option<Vec<u8>>) -> Option<u64> {
+    let object = shadow.uploaded.as_ref()?;
+    let len = shadow.len as usize;
+    let sent_why = match why {
+        Upload::First => crate::bufobj::Sent::First,
+        Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
+    };
+
+    // First time on this hot open-locked shadow: cut the full staging piece
+    // FIRST (acquiring `OWNED_SENDS` *after* any concurrent `first_sends` has
+    // finished reading and enqueuing the initial upload), then read title
+    // memory into the snapshot so priming can never enqueue an older image
+    // behind a newer first-use upload.
+    let Some(last_sent) = diff_state.as_mut() else {
+        let piece = cut_owned_piece(shadow, shadow.len)?;
+        let mut snap = vec![0u8; len];
+        if !crate::host::read_title(shadow.start as *const u8, &mut snap) {
+            snap.fill(0);
+        }
+        // SAFETY: `piece.data` maps at least `shadow.len` bytes of upload memory.
+        unsafe {
+            std::ptr::copy_nonoverlapping(snap.as_ptr(), piece.data, len);
+        }
+        crate::bufobj::sent(object, sent_why, &snap);
+        let crate::staging::Piece { buffer: upload, offset, arena, .. } = piece;
+        let own_bytes = if arena.is_none() { round_dedicated_bytes(shadow.len) } else { 0 };
+        {
+            let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+            sends.sends.push(OwnedSend {
+                copy: shadow.clone(),
+                upload,
+                offset,
+                dst_offset: 0,
+                len: shadow.len,
+                own_bytes,
+                arena,
+            });
+            OWNED_WAITING.store(true, Ordering::Release);
+        }
+        *diff_state = Some(snap);
+        return Some(shadow.len);
+    };
+
+    thread_local! {
+        static DIFF_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    DIFF_SCRATCH.with_borrow_mut(|scratch| {
+        if scratch.len() != len {
+            scratch.resize(len, 0);
+        }
+        if !crate::host::read_title(shadow.start as *const u8, scratch) {
+            scratch.fill(0);
+        }
+        let sparse = diff_dirty_runs_bounded(scratch, last_sent, DIFF_MERGE_GAP, DIFF_MAX_RUNS, len / 2);
+        let Some((runs, total_dirty)) = sparse else {
+            // Fragmented (> DIFF_MAX_RUNS) or >= 50% dirty: single full upload.
+            let piece = cut_owned_piece(shadow, shadow.len)?;
+            // SAFETY: `piece.data` maps at least `shadow.len` bytes of upload memory.
+            unsafe {
+                std::ptr::copy_nonoverlapping(scratch.as_ptr(), piece.data, len);
+            }
+            last_sent.copy_from_slice(scratch);
+            crate::bufobj::sent(object, sent_why, scratch);
+            let crate::staging::Piece { buffer: upload, offset, arena, .. } = piece;
+            let own_bytes = if arena.is_none() { round_dedicated_bytes(shadow.len) } else { 0 };
+            let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+            sends.sends.push(OwnedSend {
+                copy: shadow.clone(),
+                upload,
+                offset,
+                dst_offset: 0,
+                len: shadow.len,
+                own_bytes,
+                arena,
+            });
+            OWNED_WAITING.store(true, Ordering::Release);
+            return Some(shadow.len);
+        };
+        if total_dirty == 0 {
+            #[cfg(feature = "diagnostics")]
+            crate::bufobj::sent(object, sent_why, scratch);
+            return Some(0);
+        }
+        let piece = cut_owned_piece(shadow, total_dirty as u64)?;
+        let mut pack_off = 0usize;
+        for &(start, run_len) in &runs {
+            // SAFETY: `piece.data` maps at least `total_dirty` bytes and
+            // `pack_off + run_len <= total_dirty`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(scratch.as_ptr().add(start), piece.data.add(pack_off), run_len);
+            }
+            last_sent[start..start + run_len].copy_from_slice(&scratch[start..start + run_len]);
+            pack_off += run_len;
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::bufobj::sent(object, sent_why, scratch);
+        #[cfg(not(feature = "diagnostics"))]
+        crate::bufobj::sent(object, sent_why, &scratch[..total_dirty]);
+        let crate::staging::Piece { buffer: upload, offset, arena, .. } = piece;
+        let own_total = if arena.is_none() { round_dedicated_bytes(total_dirty as u64) } else { 0 };
+        let last_idx = runs.len() - 1;
+        let mut upload = Some(upload);
+        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cur_off = 0u64;
+        for (i, &(start, run_len)) in runs.iter().enumerate() {
+            let is_last = i == last_idx;
+            let buf = if is_last {
+                upload.take().expect("last run consumes owned upload handle")
+            } else {
+                upload.as_ref().expect("upload handle live until last run").clone()
+            };
+            sends.sends.push(OwnedSend {
+                copy: shadow.clone(),
+                upload: buf,
+                offset: offset + cur_off,
+                dst_offset: start as u64,
+                len: run_len as u64,
+                own_bytes: if is_last { own_total } else { 0 },
+                arena: if is_last { arena } else { None },
+            });
+            cur_off += run_len as u64;
+        }
+        OWNED_WAITING.store(true, Ordering::Release);
+        Some(total_dirty as u64)
+    })
 }
 
 /// No upload memory could be made for the copy `shadow`'s upload: its bytes
@@ -4062,7 +4416,16 @@ fn owned_upload_held(
 ) {
     copy_owned_piece(&piece, shadow, why);
     let crate::staging::Piece { buffer: upload, offset, arena, .. } = piece;
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len: shadow.len, arena });
+    let own_bytes = if arena.is_none() { round_dedicated_bytes(shadow.len) } else { 0 };
+    sends.sends.push(OwnedSend {
+        copy: shadow.clone(),
+        upload,
+        offset,
+        dst_offset: 0,
+        len: shadow.len,
+        own_bytes,
+        arena,
+    });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -5155,5 +5518,43 @@ mod avx2_tests {
         assert_eq!(POOL.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
         drop(reused);
         let _drain = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    #[test]
+    fn diff_dirty_runs_bounded_handles_gaps_fragmentation_and_avx2_parity() {
+        use super::{diff_dirty_runs_bounded, diff_dirty_runs_scalar, round_dedicated_bytes};
+
+        assert_eq!(round_dedicated_bytes(0), 0);
+        assert_eq!(round_dedicated_bytes(1), 65_536);
+        assert_eq!(round_dedicated_bytes(65_536), 65_536);
+        assert_eq!(round_dedicated_bytes(65_537), 131_072);
+
+        // Identical buffers -> empty runs, 0 bytes.
+        let base = vec![0xAAu8; 4096];
+        assert_eq!(diff_dirty_runs_bounded(&base, &base, 256, 64, 2048), Some((Vec::new(), 0)));
+
+        // Gap == 256 merges; gap == 257 splits.
+        let mut modified = base.clone();
+        modified[0..64].fill(0x11);
+        modified[320..352].fill(0x22); // gap 320 - 64 = 256 -> merges with [0..64)
+        modified[609..625].fill(0x33); // gap 609 - 352 = 257 -> separate run
+        let expected = diff_dirty_runs_scalar(&modified, &base, 256, 64, 2048);
+        assert_eq!(expected, Some((vec![(0, 352), (609, 16)], 368)));
+        assert_eq!(diff_dirty_runs_bounded(&modified, &base, 256, 64, 2048), expected);
+
+        // Alternating bytes (adversarial fragmentation): aborts early with None.
+        let mut frag = base.clone();
+        for i in (0..frag.len()).step_by(2) {
+            frag[i] ^= 0xFF;
+        }
+        assert_eq!(diff_dirty_runs_bounded(&frag, &base, 256, 64, 2048), None);
+
+        // Isolated 1-byte writes spaced > max_gap exceeding max_runs: aborts with None.
+        let many_runs = vec![0u8; 64 * 512];
+        let mut many_runs_now = many_runs.clone();
+        for r in 0..70 {
+            many_runs_now[r * 300] = 1;
+        }
+        assert_eq!(diff_dirty_runs_bounded(&many_runs_now, &many_runs, 256, 64, many_runs.len() / 2), None);
     }
 }

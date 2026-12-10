@@ -7557,7 +7557,7 @@ impl Host {
                         to: &send.copy.buffer,
                         from: &send.upload,
                         offset: send.offset,
-                        at: 0,
+                        at: send.dst_offset,
                         len: send.len,
                     });
                 }
@@ -7586,7 +7586,7 @@ impl Host {
                     Vec::with_capacity(up.len());
                 for send in up {
                     if send.own_buffer() {
-                        retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                        retired_bytes = retired_bytes.saturating_add(send.own_bytes() as usize);
                         retired_up.push(send.upload);
                     }
                     retired_shadows.push(send.copy);
@@ -7623,14 +7623,14 @@ impl Host {
                     ..Default::default()
                 }]);
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    list.CopyBufferRegion(&send.copy.buffer, send.dst_offset, &send.upload, send.offset, send.len);
                 }
             }
             let mut retired_up: Vec<ID3D12Resource> = Vec::new();
             let mut retired_bytes: usize = 0;
             for send in owned {
                 if send.own_buffer() {
-                    retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                    retired_bytes = retired_bytes.saturating_add(send.own_bytes() as usize);
                     retired_up.push(send.upload);
                 }
                 batch.push_held(send.copy);
@@ -7656,7 +7656,7 @@ impl Host {
                     ..Default::default()
                 }]);
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    list.CopyBufferRegion(&send.copy.buffer, send.dst_offset, &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -7676,7 +7676,7 @@ impl Host {
         let mut retired_bytes: usize = 0;
         for send in owned {
             if send.own_buffer() {
-                retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                retired_bytes = retired_bytes.saturating_add(send.own_bytes() as usize);
                 retired_up.push(send.upload);
             }
             held.push(send.copy);
@@ -7702,7 +7702,7 @@ impl Host {
                     to: send.copy.buffer.clone(),
                     from: send.upload.clone(),
                     offset: send.offset,
-                    at: 0,
+                    at: send.dst_offset,
                     len: send.len,
                 })
                 .collect();
@@ -7732,7 +7732,7 @@ impl Host {
                 list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    list.CopyBufferRegion(&send.copy.buffer, send.dst_offset, &send.upload, send.offset, send.len);
                 }
             }
             let mut retired_up: Vec<ID3D12Resource> = Vec::new();
@@ -7759,7 +7759,7 @@ impl Host {
                 list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    list.CopyBufferRegion(&send.copy.buffer, send.dst_offset, &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -7890,7 +7890,7 @@ impl Host {
                 to: &send.copy.buffer,
                 from: &send.upload,
                 offset: send.offset,
-                at: 0,
+                at: send.dst_offset,
                 len: send.len,
             });
         }
@@ -7925,7 +7925,7 @@ impl Host {
             Vec::with_capacity(up.len());
         for send in up {
             if send.own_buffer() {
-                retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                retired_bytes = retired_bytes.saturating_add(send.own_bytes() as usize);
                 retired_up.push(send.upload);
             }
             retired_shadows.push(send.copy);
