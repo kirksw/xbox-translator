@@ -429,12 +429,28 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
 /// Before `list`, a list of the layer's own that [`layer`] began, is
 /// closed: [`close`] for it.
 pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
+    layer_close_inner(list, false);
+}
+
+/// Closes a layer command list that will be folded into the main submission's
+/// `ExecuteCommandLists` slice rather than sent ahead on its own: clears
+/// `ahead` so `layers_landed` uses the flight's actual `sent` timestamp
+/// instead of capturing an early send snapshot or consuming wait bits early.
+pub(crate) fn layer_close_folded(list: &ID3D12GraphicsCommandList) {
+    layer_close_inner(list, true);
+}
+
+fn layer_close_inner(list: &ID3D12GraphicsCommandList, folded: bool) {
     if !on() {
         return;
     }
     let at = list.as_raw() as usize;
     LAYERS.with(|layers| {
         if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && x.zones.marks().closed == 0) {
+            if folded {
+                layer.ahead = false;
+                layer.at = Some(0);
+            }
             close_on(list, &layer.zones);
             // (A send ahead goes to its queue right after its close.)
             if layer.ahead

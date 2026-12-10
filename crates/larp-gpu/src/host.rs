@@ -219,6 +219,10 @@ impl<L, H, P> PreSubmitCore<L, H, P> {
         self.post.push(post);
     }
 
+    fn has_list(&self) -> bool {
+        self.list.is_some()
+    }
+
     fn flush<E>(
         self,
         execute: impl FnOnce(&L) -> Result<(), E>,
@@ -238,6 +242,13 @@ impl<L, H, P> PreSubmitCore<L, H, P> {
             run_post(post);
         }
         Ok(executed)
+    }
+
+    /// Extracts the recorded list, held resources, and deferred post-execute
+    /// actions so the caller can fold the list into the main submission's
+    /// `ExecuteCommandLists` slice. Returns `None` if no GPU list was opened.
+    fn take_for_fold(self) -> Option<(L, Vec<H>, Vec<P>)> {
+        self.list.map(|list| (list, self.held, self.post))
     }
 }
 
@@ -274,6 +285,7 @@ enum PreSubmitPost {
 struct PreSubmitBatch {
     core: PreSubmitCore<Small, std::sync::Arc<crate::shadow::Shadow>, PreSubmitPost>,
     has_tex_gpu: bool,
+    has_readback_upload: bool,
 }
 
 impl PreSubmitBatch {
@@ -292,6 +304,29 @@ impl PreSubmitBatch {
         self.has_tex_gpu = true;
     }
 
+    fn mark_readback_upload(&mut self) {
+        self.has_readback_upload = true;
+    }
+
+    fn has_descriptor_post(&self) -> bool {
+        self.core
+            .post
+            .iter()
+            .any(|p| matches!(p, PreSubmitPost::Mips { .. } | PreSubmitPost::TextureDrain { .. } | PreSubmitPost::TextureFinish))
+    }
+
+    /// Returns `true` only when this batch has an open GPU command list that is
+    /// safe to fold into index 0 of the main `GRAPHICS.ExecuteCommandLists`:
+    /// - No descriptor-mutating post actions (`Mips`, `TextureDrain`,
+    ///   `TextureFinish`), which must publish CPU descriptor-table updates
+    ///   before title lists are enqueued.
+    /// - No readback buffer uploads (`small_send` / `small_and_heap_send`),
+    ///   which rely on the separate `ExecuteCommandLists` boundary and state
+    ///   decay rather than an outgoing barrier.
+    fn can_fold(&self) -> bool {
+        self.core.has_list() && !self.has_readback_upload && !self.has_descriptor_post()
+    }
+
     fn is_mips_drained(&self, hosted: &crate::texevents::Hosted) -> bool {
         let ptr = std::ptr::from_ref(hosted);
         self.core.post.iter().any(|p| match p {
@@ -306,6 +341,106 @@ impl PreSubmitBatch {
 
     fn push_post(&mut self, post: PreSubmitPost) {
         self.core.push_post(post);
+    }
+
+    fn run_post(post: PreSubmitPost, number: u64, hitch_on: bool) {
+        match post {
+            PreSubmitPost::ObjectUploads(uploads) => {
+                for u in uploads {
+                    retire(u.buffer);
+                    retire(u.host);
+                }
+            }
+            PreSubmitPost::Mips { seen, shows, buffers } => {
+                let t_tex = hitch_on.then(std::time::Instant::now);
+                for h in &seen {
+                    h.drained();
+                }
+                for (handle, hosted) in &shows {
+                    hosted.set_sent(number);
+                    crate::texevents::handle_sent(*handle, hosted);
+                }
+                if !shows.is_empty() {
+                    let handles: Vec<u64> = shows.iter().map(|(h, _)| *h).collect();
+                    crate::mips::sent_batch(&handles);
+                }
+                for buffer in buffers {
+                    retire(buffer);
+                }
+                drop(seen);
+                for (handle, _) in shows {
+                    let slots = crate::texevents::slots_showing(handle);
+                    crate::mips::remade(slots.len() as u64);
+                    for slot in slots {
+                        crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+                    }
+                }
+                if let Some(t) = t_tex {
+                    present::hitch_add(present::HITCH_TEX_SEND, t.elapsed().as_micros() as u64);
+                }
+            }
+            PreSubmitPost::TextureDrain { sent, uploads, mirrors } => {
+                let t_tex = hitch_on.then(std::time::Instant::now);
+                for h in &sent {
+                    h.set_sent(number);
+                }
+                for upload in uploads {
+                    if let Some(buffer) = upload.buffer() {
+                        retire(buffer);
+                    }
+                }
+                for handle in mirrors {
+                    crate::descriptor::mirror_now(handle);
+                }
+                if let Some(t) = t_tex {
+                    present::hitch_add(present::HITCH_TEX_SEND, t.elapsed().as_micros() as u64);
+                }
+            }
+            PreSubmitPost::TextureFinish => {
+                let t_tex = hitch_on.then(std::time::Instant::now);
+                Host::texture_send_finish();
+                if let Some(t) = t_tex {
+                    present::hitch_add(present::HITCH_TEX_SEND, t.elapsed().as_micros() as u64);
+                }
+            }
+            PreSubmitPost::ReadbackRelease { bytes, buffers } => {
+                if !buffers.is_empty() {
+                    retire_release(bytes, buffers);
+                }
+            }
+            PreSubmitPost::ReadbackRetire(buffers) => {
+                for buffer in buffers {
+                    retire(buffer);
+                }
+            }
+        }
+    }
+
+    /// Closes the recorded pre-submission graphics command list so it can be
+    /// prepended to the main `GRAPHICS.ExecuteCommandLists` slice.
+    fn close_for_fold(self, hitch_on: bool) -> Option<FoldedPreBatch> {
+        let _zone = larp_tracy::zone!("submit: pre_batch_close");
+        let has_tex_gpu = self.has_tex_gpu;
+        let (small, held, post) = self.core.take_for_fold()?;
+        let t_close = (hitch_on && has_tex_gpu).then(std::time::Instant::now);
+        crate::cardzones::layer_close_folded(&small.1);
+        // SAFETY: `small.1` is open on this thread's allocator; closing and
+        // casting prepares it to execute at index 0 of the main submission's
+        // `GRAPHICS.ExecuteCommandLists` slice while `held` and `post` keep
+        // all referenced resources alive until `complete` retires them.
+        let closed = unsafe {
+            crate::submitzones::host(|| -> windows::core::Result<ID3D12CommandList> {
+                small.1.Close()?;
+                small.1.cast()
+            })
+        };
+        if let Some(t) = t_close {
+            present::hitch_add(present::HITCH_TEX_SEND, t.elapsed().as_micros() as u64);
+        }
+        match closed {
+            Ok(cmd) => Some(FoldedPreBatch { cmd, small, held, post }),
+            Err(e) => fail(format_args!("pre-submission graphics batch could not be closed ({e})")),
+        }
     }
 
     fn flush(self, host: &Host, number: u64, hitch_on: bool) {
@@ -344,76 +479,7 @@ impl PreSubmitBatch {
                 host.card_sent(crate::queues::GRAPHICS);
                 keep_small(number, small, held);
             },
-            |post| match post {
-                PreSubmitPost::ObjectUploads(uploads) => {
-                    for u in uploads {
-                        retire(u.buffer);
-                        retire(u.host);
-                    }
-                }
-                PreSubmitPost::Mips { seen, shows, buffers } => {
-                    let t_tex = hitch_on.then(std::time::Instant::now);
-                    for h in &seen {
-                        h.drained();
-                    }
-                    for (handle, hosted) in &shows {
-                        hosted.set_sent(number);
-                        crate::texevents::handle_sent(*handle, hosted);
-                    }
-                    if !shows.is_empty() {
-                        let handles: Vec<u64> = shows.iter().map(|(h, _)| *h).collect();
-                        crate::mips::sent_batch(&handles);
-                    }
-                    for buffer in buffers {
-                        retire(buffer);
-                    }
-                    drop(seen);
-                    for (handle, _) in shows {
-                        let slots = crate::texevents::slots_showing(handle);
-                        crate::mips::remade(slots.len() as u64);
-                        for slot in slots {
-                            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
-                        }
-                    }
-                    if let Some(t) = t_tex {
-                        present::hitch_add(present::HITCH_TEX_SEND, t.elapsed().as_micros() as u64);
-                    }
-                }
-                PreSubmitPost::TextureDrain { sent, uploads, mirrors } => {
-                    let t_tex = hitch_on.then(std::time::Instant::now);
-                    for h in &sent {
-                        h.set_sent(number);
-                    }
-                    for upload in uploads {
-                        if let Some(buffer) = upload.buffer() {
-                            retire(buffer);
-                        }
-                    }
-                    for handle in mirrors {
-                        crate::descriptor::mirror_now(handle);
-                    }
-                    if let Some(t) = t_tex {
-                        present::hitch_add(present::HITCH_TEX_SEND, t.elapsed().as_micros() as u64);
-                    }
-                }
-                PreSubmitPost::TextureFinish => {
-                    let t_tex = hitch_on.then(std::time::Instant::now);
-                    Host::texture_send_finish();
-                    if let Some(t) = t_tex {
-                        present::hitch_add(present::HITCH_TEX_SEND, t.elapsed().as_micros() as u64);
-                    }
-                }
-                PreSubmitPost::ReadbackRelease { bytes, buffers } => {
-                    if !buffers.is_empty() {
-                        retire_release(bytes, buffers);
-                    }
-                }
-                PreSubmitPost::ReadbackRetire(buffers) => {
-                    for buffer in buffers {
-                        retire(buffer);
-                    }
-                }
-            },
+            |post| Self::run_post(post, number, hitch_on),
         );
         if let Err(((e, submitted_to_queue), small, held, post)) = res {
             if submitted_to_queue {
@@ -423,6 +489,41 @@ impl PreSubmitBatch {
             }
             fail(format_args!("pre-submission graphics batch could not be sent ({e})"));
         }
+    }
+}
+
+/// A closed [`PreSubmitBatch`] folded into index 0 of the main submission's
+/// `GRAPHICS.ExecuteCommandLists` slice. Must either be completed via
+/// [`Self::complete`] after `ExecuteCommandLists` + `GetDeviceRemovedReason()`
+/// succeed, or pinned via [`Self::leak_on_device_loss`] if submission fails.
+struct FoldedPreBatch {
+    cmd: ID3D12CommandList,
+    small: Small,
+    held: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    post: Vec<PreSubmitPost>,
+}
+
+impl FoldedPreBatch {
+    fn complete(self, number: u64, hitch_on: bool) {
+        let _zone = larp_tracy::zone!("submit: pre_batch_post");
+        let Self { cmd: _, small, held, post } = self;
+        keep_small(number, small, held);
+        for item in post {
+            PreSubmitBatch::run_post(item, number, hitch_on);
+        }
+    }
+
+    fn leak_on_device_loss(self) {
+        std::mem::forget(self);
+    }
+}
+
+/// Prepends `cmd` to `lists` at index 0 and shifts every group boundary in
+/// `ends` by `+1` so bottom-of-pipe write fences stay aligned with their lists.
+fn prepend_folded_list<T>(lists: &mut Vec<Option<T>>, ends: &mut [usize], cmd: T) {
+    lists.insert(0, Some(cmd));
+    for end in ends {
+        *end += 1;
     }
 }
 
@@ -7512,6 +7613,7 @@ impl Host {
                 .any(|send| t.names(std::sync::Arc::as_ptr(&send.copy) as usize))
         });
         if let Some(batch) = batch {
+            batch.mark_readback_upload();
             let list = batch.open(self, "no host list to send readback objects' bytes up");
             // SAFETY: `list` is open on this thread's allocator; buffers are
             // held in `batch` until `flush` executes and retires them for `number`.
@@ -7621,6 +7723,7 @@ impl Host {
         }
         self.graphics_send(crate::queues::SEND_READBACK, |t| owned.iter().any(|send| t.names(std::sync::Arc::as_ptr(&send.copy) as usize)));
         if let Some(batch) = batch {
+            batch.mark_readback_upload();
             let list = batch.open(self, "no host list to send readback objects' bytes up");
             // SAFETY: `list` is open on this thread's allocator; buffers are
             // held in `batch` until `flush` executes and retires them for `number`.
@@ -8098,9 +8201,15 @@ impl Host {
             self.texture_drain(number, drained, batch.as_deref_mut());
         }
         if let Some(batch) = batch {
-            // Defer `due` flips and `lingered` unbinds until after the
-            // coalesced graphics list executes and calls `set_sent` / `handle_sent`.
-            batch.push_post(PreSubmitPost::TextureFinish);
+            // Defer `due` flips and `lingered` unbinds only when the batch has
+            // pending mip/drain descriptor publications that must run first.
+            // Otherwise run immediately so descriptor flips complete before
+            // title lists are submitted and non-descriptor batches can fold.
+            if batch.has_descriptor_post() {
+                batch.push_post(PreSubmitPost::TextureFinish);
+            } else {
+                Self::texture_send_finish();
+            }
         } else {
             Self::texture_send_finish();
         }
@@ -8828,7 +8937,15 @@ impl Host {
     /// `flown`: the submission is sent ahead with [`late`]. Its compare
     /// then stores the hashes it makes (see [`flagged_pieces`] and
     /// `crate::shadow`'s notes on the relay).
-    fn card_before(&self, runs: &[&HostList], flown: bool, number: u64, pre_batch: bool) -> Option<CardPlan> {
+    fn card_before(
+        &self,
+        runs: &[&HostList],
+        flown: bool,
+        number: u64,
+        pre_batch: bool,
+        pre: &mut Option<PreSubmitBatch>,
+        hitch_on: bool,
+    ) -> Option<CardPlan> {
         let _zone = larp_tracy::zone!("card_before: copies in the card's memory up");
         use std::sync::Arc;
         // The ranges this submission's shaders may write, per copy.
@@ -8921,6 +9038,12 @@ impl Host {
                     fail(format_args!("no host list for copies between host copies on the card"));
                 };
                 pre_sync.0[1] = Some(second);
+            }
+            // `card_before` has GPU work to submit on `GRAPHICS`; flush any
+            // deferred `PreSubmitBatch` here (outside `QUEUE_ORDER`/`CARD_WORK`)
+            // so `small_send` / texture uploads execute strictly ahead of it.
+            if let Some(batch) = pre.take() {
+                batch.flush(self, number, hitch_on);
             }
         }
         // With the relay: the order of the queue is held from here until
@@ -10165,12 +10288,29 @@ impl Host {
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
     ) -> windows::core::Result<u64> {
+        self.send_lists_inner(submitted, queue, lists, false)
+    }
+
+    fn send_lists_inner(
+        &self,
+        submitted: &mut [u64; 2],
+        queue: usize,
+        lists: &[Option<ID3D12CommandList>],
+        check_device_removed: bool,
+    ) -> windows::core::Result<u64> {
         // (None where every list of the submission was left out: then only
         // the signal is sent.)
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
+            if check_device_removed {
+                // `ExecuteCommandLists` returns `void`; fail closed before
+                // publishing `signalled` or deferred post-execute readiness
+                // notifications (Rule 20).
+                // SAFETY: plain device-status query on our live device.
+                unsafe { self.device.GetDeviceRemovedReason()? };
+            }
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -11078,10 +11218,18 @@ impl Host {
                 crate::heapfeed::send(self, this_submission);
             }
         }
-        if let Some(batch) = pre.take() {
-            batch.flush(self, this_submission, hitch_on);
+        let heapfeed_incomplete = crate::heapfeed::take_incomplete();
+        let can_fold_pre = late
+            && queue == crate::queues::GRAPHICS
+            && ends.is_empty()
+            && !heapfeed_incomplete
+            && pre.as_ref().is_some_and(PreSubmitBatch::can_fold);
+        if !can_fold_pre {
+            if let Some(batch) = pre.take() {
+                batch.flush(self, this_submission, hitch_on);
+            }
         }
-        if crate::heapfeed::take_incomplete() {
+        if heapfeed_incomplete {
             // Staging allocation failed partway and left unflushed writes in
             // `pending_small`: settle in-flight submissions to reclaim upload
             // arenas and retry once before this submission executes.
@@ -11093,14 +11241,27 @@ impl Host {
         }
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
-        // graphics queue ahead of them.
-        crate::sparse::send(self);
+        // graphics queue ahead of them. If `sparse::send` actually emits tile
+        // ops, flush any deferred `PreSubmitBatch` first (outside the sparse
+        // lock) to preserve exact baseline queue order.
+        crate::sparse::send_with_before(self, || {
+            if let Some(batch) = pre.take() {
+                batch.flush(self, this_submission, hitch_on);
+            }
+        });
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
-        let card = self.card_before(runs, flown, this_submission, pre_batch);
+        let card = self.card_before(runs, flown, this_submission, pre_batch, &mut pre, hitch_on);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
-        self.sends_signal(&mut submitted, late);
+        let folded_pre = pre.take().and_then(|batch| batch.close_for_fold(hitch_on));
+        let folded_sends_made = if let Some(folded) = folded_pre.as_ref() {
+            prepend_folded_list(&mut lists, &mut ends, folded.cmd.clone());
+            self.sends_made.swap(false, Ordering::Relaxed)
+        } else {
+            self.sends_signal(&mut submitted, late);
+            false
+        };
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
@@ -11116,7 +11277,7 @@ impl Host {
         }
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
-            let signalled = crate::submitzones::host(|| {
+            let signalled = crate::submitzones::host(|| -> windows::core::Result<(Vec<u64>, u64)> {
                 // The compute queue's lists and the relay's fetch go to the
                 // queues one at a time ([`Host::behind_fetch`]).
                 let _order = (queue == crate::queues::COMPUTE).then(|| {
@@ -11131,14 +11292,38 @@ impl Host {
                 // thread queued it: the lists may read what any of them
                 // copies.
                 self.behind_copies(queue);
-                self.send_groups(&mut submitted, queue, &lists, &ends)
+                if folded_pre.is_some() {
+                    // Folded path requires `ends.is_empty()` so there is a
+                    // single `ExecuteCommandLists`; `send_lists_inner(..., true)`
+                    // checks `GetDeviceRemovedReason()` BEFORE `signal()`
+                    // publishes `signalled` (Rule 20) while preserving exact
+                    // `queues::sent` accounting.
+                    debug_assert!(ends.is_empty());
+                    let fence = self.send_lists_inner(&mut submitted, queue, &lists, true)?;
+                    Ok((Vec::new(), fence))
+                } else {
+                    self.send_groups(&mut submitted, queue, &lists, &ends)
+                }
             });
-            self.card_sent(queue);
             crate::submitzones::to(crate::submitzones::Place::After);
             let (marks, fence) = match signalled {
-                Ok(sent) => sent,
-                Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
+                Ok(sent) => {
+                    self.card_sent(queue);
+                    sent
+                }
+                Err(e) => {
+                    if let Some(folded) = folded_pre {
+                        folded.leak_on_device_loss();
+                    }
+                    fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
+                }
             };
+            if let Some(folded) = folded_pre {
+                if folded_sends_made {
+                    self.sends_at.store(fence, Ordering::Release);
+                }
+                folded.complete(this_submission, hitch_on);
+            }
             let back = declared_writes(runs);
             let closed = closed_ranges(runs);
             let backs: Vec<(usize, usize)> = runs
@@ -13882,5 +14067,46 @@ mod sent_once_tests {
         assert!(!super::keys_overlap(many.iter().copied(), [(17, 18), (19, 20)].into_iter()));
         assert!(super::keys_overlap(many.iter().copied(), [(17, 16)].into_iter()));
         assert!(super::keys_overlap(many.iter().copied(), [(9, 100)].into_iter()));
+    }
+
+    #[test]
+    fn pre_batch_take_for_fold_returns_none_without_list() {
+        let mut batch: super::PreSubmitCore<u32, u32, &'static str> = super::PreSubmitCore::default();
+        assert!(!batch.has_list());
+        batch.push_post("tex:finish");
+        assert!(batch.take_for_fold().is_none());
+    }
+
+    #[test]
+    fn pre_batch_take_for_fold_preserves_list_held_and_fifo_post() {
+        let mut batch: super::PreSubmitCore<u32, u32, &'static str> = super::PreSubmitCore::default();
+        let _ = batch.open_or_get(|| 99);
+        assert!(batch.has_list());
+        batch.push_held(10);
+        batch.push_held(20);
+        batch.push_post("post:object_send");
+        batch.push_post("post:mips_send");
+        batch.push_post("post:texture_drain");
+
+        let (list, held, post) = batch.take_for_fold().expect("opened batch must fold");
+        assert_eq!(list, 99);
+        assert_eq!(held, [10, 20]);
+        assert_eq!(post, ["post:object_send", "post:mips_send", "post:texture_drain"]);
+    }
+
+    #[test]
+    fn prepend_folded_list_shifts_group_ends() {
+        let mut lists = vec![Some(10), Some(20), Some(30)];
+        let mut ends = vec![1, 3];
+        super::prepend_folded_list(&mut lists, &mut ends, 1);
+        assert_eq!(lists, vec![Some(1), Some(10), Some(20), Some(30)]);
+        assert_eq!(ends, vec![2, 4]);
+
+        // Empty lists case: folded batch still executes as a 1-list submission.
+        let mut empty_lists: Vec<Option<u32>> = Vec::new();
+        let mut empty_ends: Vec<usize> = Vec::new();
+        super::prepend_folded_list(&mut empty_lists, &mut empty_ends, 7);
+        assert_eq!(empty_lists, vec![Some(7)]);
+        assert!(empty_ends.is_empty());
     }
 }

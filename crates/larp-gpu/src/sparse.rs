@@ -605,6 +605,14 @@ struct Op {
 /// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
+    send_with_before(host, || {});
+}
+
+/// Like [`send`], but runs `before_tiles` after releasing the sparse registry
+/// lock and only when tile mappings/unmaps are actually about to be emitted on
+/// the graphics queue, allowing callers to flush any deferred pre-submission
+/// graphics batch first.
+pub(crate) fn send_with_before(host: &crate::host::Host, before_tiles: impl FnOnce()) {
     let work = WORK_PENDING.load(Ordering::Acquire);
     let now = if work {
         crate::host::now_us()
@@ -697,6 +705,9 @@ pub(crate) fn send(host: &crate::host::Host) {
             }
         });
         NEXT_IDLE_US.store(next_idle, Ordering::Release);
+    }
+    if !unmaps.is_empty() || !maps.is_empty() {
+        before_tiles();
     }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
