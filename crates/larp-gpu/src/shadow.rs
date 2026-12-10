@@ -2019,9 +2019,44 @@ impl Shadow {
     /// ([`Shadow::refresh`], [`Shadow::gpu_writes`], [`Shadow::update`]);
     /// its bytes go up from title memory through the feed. Not counted with
     /// the copies of memory the GPU owns.
-    fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
+    fn fed_copy(start: u64, len: u64) -> Option<(Shadow, Option<*mut u8>)> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+        let host = host()?;
+        let (buffer, heap, direct_ptr, prebuilt_lines) = if crate::heapfeed::gpu_upload_on()
+            && let Some((b, h, ptr)) = host.uav_gpu_upload_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)
+        {
+            // Pre-create the 64 KiB and 128 KiB grid aliases (used by 12-byte
+            // typed SRVs in `Shadow::on_element`) before publishing direct mode
+            // so any placed-alias failure cleanly falls back to the DEFAULT heap.
+            let line = 1u64 << 16;
+            let mut aliases = Vec::with_capacity(2);
+            let mut aliases_ok = true;
+            for k in 1u64..=2 {
+                let from = k * line;
+                if from < size {
+                    match host.uav_buffer_from(&h, from, size - from) {
+                        Some(alias) => aliases.push((k, alias)),
+                        None => {
+                            aliases_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if aliases_ok {
+                (b, h, Some(ptr), aliases)
+            } else {
+                tracing::warn!(size, "host buffers: GPU_UPLOAD fed heap grid alias placement failed; falling back to DEFAULT");
+                drop(aliases);
+                drop(b);
+                drop(h);
+                let (b, h) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+                (b, h, None, Vec::new())
+            }
+        } else {
+            let (b, h) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+            (b, h, None, Vec::new())
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2029,8 +2064,8 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
-        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
-        Some(shadow)
+        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(prebuilt_lines) });
+        Some((shadow, direct_ptr))
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element
@@ -5102,9 +5137,9 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
         crate::heapfeed::beside(start, len);
         return None;
     }
-    let fed = Shadow::fed_copy(from, to - from).map(Arc::new);
-    if let Some(fed) = &fed
-        && crate::heapfeed::fill(fed)
+    let fed = Shadow::fed_copy(from, to - from).map(|(s, ptr)| (Arc::new(s), ptr));
+    if let Some((fed, direct_ptr)) = &fed
+        && crate::heapfeed::fill(fed, *direct_ptr)
     {
         return Some(fed.clone());
     }

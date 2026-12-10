@@ -201,6 +201,21 @@ struct Heap {
     end: usize,
     /// Its copy, the fed heap (`Shadow::fed`), which holds the card buffer.
     shadow: Arc<Shadow>,
+    /// Persistently mapped ReBAR `D3D12_HEAP_TYPE_GPU_UPLOAD` pointer (stored
+    /// as `usize` for `Send`; kept alive by `shadow` for the lifetime of `Heap`).
+    direct_ptr: Option<usize>,
+}
+
+/// Whether `Shadow::fed` should attempt `D3D12_HEAP_TYPE_GPU_UPLOAD` direct
+/// CPU-to-VRAM writes (opt-in via `LARP_HEAP_GPU_UPLOAD=1`; default OFF until
+/// lower-VRAM and cross-adapter validation is complete).
+pub(crate) fn gpu_upload_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_HEAP_GPU_UPLOAD")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
 }
 
 /// What the feed holds, under one lock: an announcement takes its bytes and
@@ -301,6 +316,11 @@ struct Feed {
     next_seq: u64,
     scratch: Vec<u8>,
     block_buf: Vec<u8>,
+    /// Queued direct GPU_UPLOAD writes buffered on title threads and flushed to
+    /// VRAM at host submission time (`drain_for_send`), matching the exact
+    /// publication point of the staged COPY path under `LARP_THIN`.
+    direct_pending: Vec<SmallWrite>,
+    direct_scratch: Vec<u8>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -325,6 +345,8 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     next_seq: 0,
     scratch: Vec::new(),
     block_buf: Vec::new(),
+    direct_pending: Vec::new(),
+    direct_scratch: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -495,6 +517,56 @@ impl Feed {
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let byte_len = to - from;
+        if let Some(h) = self.heap.as_ref()
+            && let Some(direct) = h.direct_ptr
+        {
+            debug_assert!(from >= start && to <= h.end && start == h.start);
+            // Buffer into cached RAM on the title thread; `drain_for_send()`
+            // flushes to the mapped GPU_UPLOAD VRAM buffer at host submission
+            // time (exact same publication point as the staged COPY path, so
+            // `LARP_THIN` never exposes an earlier submission to premature CPU
+            // overwrites). Only announced spans are copied (no gap fill).
+            // Bound pending RAM during a submit stall by flushing buffered
+            // writes directly to VRAM if we would exceed `DIRECT_SCRATCH_HARD_CAP`.
+            if self.direct_scratch.len().saturating_add(byte_len) > DIRECT_SCRATCH_HARD_CAP {
+                if !self.direct_pending.is_empty() {
+                    flush_direct_writes(direct as *mut u8, &self.direct_pending, &self.direct_scratch);
+                    self.direct_pending.clear();
+                    self.direct_scratch.clear();
+                }
+                if byte_len > DIRECT_SCRATCH_HARD_CAP {
+                    // SAFETY: `direct` is mapped GPU_UPLOAD VRAM covering `[h.start, h.end)`.
+                    let dst = unsafe { (direct as *mut u8).add(from - start) };
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(model) = &mut self.model {
+                        let beside = &mut model[from - start..to - start];
+                        take(from, beside.as_mut_ptr(), byte_len);
+                        unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, byte_len) };
+                    } else {
+                        take(from, dst, byte_len);
+                    }
+                    #[cfg(not(feature = "diagnostics"))]
+                    take(from, dst, byte_len);
+                    #[cfg(target_arch = "x86_64")]
+                    unsafe { std::arch::x86_64::_mm_sfence() };
+                    return Ok(());
+                }
+            }
+            let scratch_off = self.direct_scratch.len();
+            self.direct_scratch.resize(scratch_off + byte_len, 0);
+            // SAFETY: `direct_scratch` is cached RAM of length `scratch_off + byte_len`.
+            take(from, unsafe { self.direct_scratch.as_mut_ptr().add(scratch_off) }, byte_len);
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut self.model {
+                model[from - start..to - start]
+                    .copy_from_slice(&self.direct_scratch[scratch_off..scratch_off + byte_len]);
+            }
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1);
+            self.direct_pending.push(SmallWrite { at: (from - start) as u64, len: byte_len, scratch_off, seq });
+            QUEUED.store(true, Ordering::Release);
+            return Ok(());
+        }
         if coalesce_on() && byte_len <= SMALL_MAX && self.scratch.len() + byte_len <= SCRATCH_CAP {
             let scratch_off = self.scratch.len();
             self.scratch.resize(scratch_off + byte_len, 0);
@@ -572,7 +644,7 @@ fn no_upload_memory() {
 /// what was made is dropped with the lock let go. False if no upload memory
 /// could be had for it (the heap is then not fed), or if another fill came
 /// first.
-pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
+pub(crate) fn fill(shadow: &Arc<Shadow>, direct_ptr: Option<*mut u8>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
     let mut made: Option<Made> = None;
@@ -587,7 +659,21 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        if let Some(ptr) = direct_ptr {
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut feed.model {
+                take(start, model.as_mut_ptr(), end - start);
+                // SAFETY: `ptr` is mapped GPU_UPLOAD VRAM of `end - start` bytes.
+                unsafe { std::ptr::copy_nonoverlapping(model.as_ptr(), ptr, end - start) };
+            } else {
+                take(start, ptr, end - start);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            take(start, ptr, end - start);
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: flushes x86 write-combining buffers to PCIe/VRAM.
+            unsafe { std::arch::x86_64::_mm_sfence() };
+        } else if let Err(want) = feed.queue(start, start, end, &mut made) {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -612,17 +698,25 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                  each list's submission over the ranges its binds read"
             );
         }
-        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        let is_direct = direct_ptr.is_some();
+        feed.heap = Some(Heap { start, end, shadow: shadow.clone(), direct_ptr: direct_ptr.map(|p| p as usize) });
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
         drop(made);
-        tracing::info!(
-            "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
-             title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
-        );
+        if is_direct {
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: one GPU_UPLOAD ReBAR buffer in VRAM, fed directly from title \
+                 memory (zero copy-queue staging)"
+            );
+        } else {
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
+                 title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
+            );
+        }
         return true;
     }
 }
@@ -1823,7 +1917,83 @@ pub(crate) fn queued() -> bool {
 
 /// Drains `pending_small` into `queued` (allocating upload memory unlocked if
 /// needed) and returns `(queued, card_buffer)` for submission `number`.
+/// Maximum retained capacity for `DirectFlush` / `Feed` ping-pong direct-write
+/// scratch buffers (`16 MiB` bytes, `16_384` write records).
+const DIRECT_SCRATCH_RETAIN_CAP: usize = 16 << 20;
+const DIRECT_WRITES_RETAIN_CAP: usize = 16_384;
+/// Hard bound on buffered direct-write bytes before flushing in-place so a
+/// submit stall can never grow pending RAM without bound.
+const DIRECT_SCRATCH_HARD_CAP: usize = 32 << 20;
+
+/// Flushes `writes` (in chronological `seq` order) from `scratch` into `dst`
+/// (persistently mapped ReBAR `GPU_UPLOAD` VRAM) in O(N) time with exact
+/// last-writer-wins semantics, then drains x86 write-combining buffers with
+/// `_mm_sfence()`.
+fn flush_direct_writes(dst: *mut u8, writes: &[SmallWrite], scratch: &[u8]) {
+    if writes.is_empty() {
+        return;
+    }
+    for w in writes {
+        if w.len == 0 {
+            continue;
+        }
+        // SAFETY: `dst` is mapped GPU_UPLOAD VRAM covering `[w.at, w.at + w.len)`,
+        // and `scratch[w.scratch_off..w.scratch_off + w.len]` is in bounds.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                scratch.as_ptr().add(w.scratch_off),
+                dst.add(w.at as usize),
+                w.len,
+            );
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: flushes x86 write-combining buffers to PCIe/VRAM before GPU submit.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+}
+
 fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    // Fast path for ReBAR `D3D12_HEAP_TYPE_GPU_UPLOAD`: serialize flushes with
+    // `DIRECT_FLUSH` (strictly outside `FEED`), swap buffered writes with warm
+    // ping-pong scratch vectors under `FEED` (zero per-submit reallocation),
+    // and stream to mapped VRAM at host submission time (exact same publication
+    // point as the staged COPY path).
+    if gpu_upload_on() {
+        struct DirectFlush {
+            writes: Vec<SmallWrite>,
+            scratch: Vec<u8>,
+        }
+        static DIRECT_FLUSH: Mutex<DirectFlush> = Mutex::new(DirectFlush {
+            writes: Vec::new(),
+            scratch: Vec::new(),
+        });
+        let mut flusher = DIRECT_FLUSH.lock().unwrap_or_else(|e| e.into_inner());
+        flusher.writes.clear();
+        flusher.scratch.clear();
+        let mut guard = feed();
+        if let Some(direct) = guard.heap.as_ref().and_then(|h| h.direct_ptr) {
+            std::mem::swap(&mut flusher.writes, &mut guard.direct_pending);
+            std::mem::swap(&mut flusher.scratch, &mut guard.direct_scratch);
+            QUEUED.store(false, Ordering::Release);
+            INCOMPLETE.store(false, Ordering::Release);
+            drop(guard);
+            if !flusher.writes.is_empty() {
+                flush_direct_writes(direct as *mut u8, &flusher.writes, &flusher.scratch);
+            }
+            flusher.writes.clear();
+            flusher.scratch.clear();
+            if flusher.scratch.capacity() > DIRECT_SCRATCH_RETAIN_CAP {
+                flusher.scratch.shrink_to(DIRECT_SCRATCH_RETAIN_CAP / 2);
+            }
+            if flusher.writes.capacity() > DIRECT_WRITES_RETAIN_CAP {
+                flusher.writes.shrink_to(DIRECT_WRITES_RETAIN_CAP / 2);
+            }
+            return None;
+        }
+        drop(guard);
+    }
     let mut made: Option<Made> = None;
     loop {
         let mut guard = feed();
@@ -1954,5 +2124,34 @@ mod coalesce_tests {
         let blocks = coalesce_spans(writes, heap_start, &[], 512);
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].2.iter().map(|w| w.seq).collect::<Vec<_>>(), vec![3, 4]);
+    }
+
+    #[test]
+    fn flush_direct_writes_preserves_last_writer_wins_on_overlaps() {
+        let mut scratch = Vec::new();
+        let mut writes = Vec::new();
+        let mut push = |at: u64, bytes: &[u8], seq: u64| {
+            let off = scratch.len();
+            scratch.extend_from_slice(bytes);
+            writes.push(SmallWrite { at, len: bytes.len(), scratch_off: off, seq });
+        };
+        // Older wide write [0..16] = 1
+        push(0, &[1u8; 16], 0);
+        // Middle write [4..12] = 2 (splits older into [0..4] and [12..16])
+        push(4, &[2u8; 8], 1);
+        // Newer write [8..20] = 3 (partially overlaps middle & older)
+        push(8, &[3u8; 12], 2);
+        // Exact repeat write [0..4] = 4 (completely shadows [0..4] of seq 0)
+        push(0, &[4u8; 4], 3);
+
+        let mut actual = vec![0xAAu8; 24];
+        flush_direct_writes(actual.as_mut_ptr(), &writes, &scratch);
+
+        let mut expected = vec![0xAAu8; 24];
+        for w in &writes {
+            let dst = w.at as usize;
+            expected[dst..dst + w.len].copy_from_slice(&scratch[w.scratch_off..w.scratch_off + w.len]);
+        }
+        assert_eq!(actual, expected);
     }
 }
