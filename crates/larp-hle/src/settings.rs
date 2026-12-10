@@ -150,6 +150,8 @@ struct State {
     live: bool,
     /// The title's first apply was seen.
     applied: bool,
+    /// Monotonic revision assigned under `STATE` for `frame_rate` publications.
+    frame_rate_rev: u64,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -546,6 +548,10 @@ pub fn load(path: PathBuf) {
         };
         println!("resolution     the title's output size this run: {given}");
     }
+    let initial_frame_rate = opts
+        .iter()
+        .find(|o| o.def.key == "frame_rate")
+        .map(|o| o.written().map(|v| v.round().max(0.0) as u32).unwrap_or(0));
     *state() = Some(State {
         path,
         file,
@@ -554,7 +560,11 @@ pub fn load(path: PathBuf) {
         manager: None,
         live: false,
         applied: false,
+        frame_rate_rev: 1,
     });
+    if let Some(fps) = initial_frame_rate {
+        larp_gpu::frame::set_target_fps(fps, 1);
+    }
 }
 
 /// The title's settings manager is hooked: its apply always, its update's
@@ -779,19 +789,28 @@ pub unsafe fn applying(block: *mut u8) {
     let first = !s.applied;
     s.applied = true;
     let mut ours = Vec::new();
+    let mut frame_rate_update: Option<u32> = None;
     for o in &mut s.opts {
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
         match o.written() {
-            None => o.title = Some(was),
+            None => {
+                o.title = Some(was);
+                if o.def.key == "frame_rate" {
+                    frame_rate_update = Some(0);
+                }
+            }
             Some(v) => {
                 if first {
                     o.title = Some(was);
                 }
                 // SAFETY: as above, and writable (the caller).
                 unsafe { put(block, o.def.target, v) };
+                if o.def.key == "frame_rate" {
+                    frame_rate_update = Some(v.round().max(0.0) as u32);
+                }
                 if first {
                     ours.push(format!(
                         "{} {} (the title's {})",
@@ -807,6 +826,14 @@ pub unsafe fn applying(block: *mut u8) {
                 }
             }
         }
+    }
+    let frame_rate_pub = frame_rate_update.map(|fps| {
+        s.frame_rate_rev = s.frame_rate_rev.wrapping_add(1);
+        (fps, s.frame_rate_rev)
+    });
+    drop(guard);
+    if let Some((fps, rev)) = frame_rate_pub {
+        larp_gpu::frame::set_target_fps(fps, rev);
     }
     if first {
         println!(
@@ -880,11 +907,15 @@ pub unsafe fn asking(manager: usize) {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
     let mut given = Vec::new();
+    let mut frame_rate_update: Option<u32> = None;
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
         };
         o.running = pick;
+        if o.def.key == "frame_rate" {
+            frame_rate_update = Some(o.written().map(|v| v.round().max(0.0) as u32).unwrap_or(0));
+        }
         if o.def.target.in_block()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
         {
@@ -894,7 +925,14 @@ pub unsafe fn asking(manager: usize) {
         }
     }
     QUEUED.store(false, Ordering::Release);
+    let frame_rate_pub = frame_rate_update.map(|fps| {
+        s.frame_rate_rev = s.frame_rate_rev.wrapping_add(1);
+        (fps, s.frame_rate_rev)
+    });
     drop(guard);
+    if let Some((fps, rev)) = frame_rate_pub {
+        larp_gpu::frame::set_target_fps(fps, rev);
+    }
     if given.is_empty() {
         return;
     }
