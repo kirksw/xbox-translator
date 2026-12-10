@@ -2,12 +2,23 @@
 
 use super::*;
 
-const BUFFERS: u32 = 2;
+const BUFFERS: u32 = 3;
 
-/// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
-/// frame generation owns it (`crate::slfg::buffers`).
+/// The swap chain's back buffers: [`BUFFERS`] (overridable via
+/// `LARP_SWAPCHAIN_BUFFERS` `2..=8`), or more where Streamline's frame
+/// generation owns it (`crate::slfg::buffers`).
 pub(super) fn buffers() -> u32 {
-    if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
+    if crate::slfg::ready() {
+        return crate::slfg::buffers();
+    }
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("LARP_SWAPCHAIN_BUFFERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|n| (2..=8).contains(n))
+            .unwrap_or(BUFFERS)
+    })
 }
 
 /// Whether the swap chain was made to present without waiting for the
