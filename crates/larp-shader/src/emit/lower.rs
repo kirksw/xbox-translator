@@ -302,6 +302,7 @@ struct Fixed<'a> {
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
     exports: HashMap<Site, &'a Export>,
+    color_outputs: [Option<usize>; 8],
     interps: HashMap<Site, &'a Interp>,
     def_block: HashMap<Value, usize>,
     round16: Vec<Round16>,
@@ -312,6 +313,37 @@ struct Fixed<'a> {
     left: Vec<crate::ir::Left>,
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
     writes_uavs: bool,
+}
+
+/// DXIL signature element for each hardware color export (#3260).
+/// The compact mapping is taken only when the exports cover exactly
+/// `mrt0..mrtN-1` for the N enabled rows in `CB_SHADER_MASK`.
+fn color_outputs(stage: &StageIo, outputs: &[SigElement], exports: &[Export]) -> [Option<usize>; 8] {
+    let mut direct = [None; 8];
+    let StageIo::Ps { cb_shader_mask, .. } = stage else {
+        return direct;
+    };
+    for (id, output) in outputs.iter().enumerate() {
+        if output.kind == 16 && let Some(row @ 0..=7) = output.row {
+            direct[row as usize].get_or_insert(id);
+        }
+    }
+    let mut compact = [None; 8];
+    let mut count = 0;
+    for (row, id) in direct.iter().enumerate() {
+        if (cb_shader_mask >> (4 * row)) & 0xf != 0 {
+            let Some(id) = *id else { return direct };
+            compact[count] = Some(id);
+            count += 1;
+        }
+    }
+    let mut slots = 0u16;
+    for export in exports {
+        if let Target::Color(n @ 0..=7) = export.target {
+            slots |= 1 << n;
+        }
+    }
+    if slots == (1 << count) - 1 { compact } else { direct }
 }
 
 impl<'a> Fixed<'a> {
@@ -337,6 +369,7 @@ impl<'a> Fixed<'a> {
                 .collect(),
             scalar: x.res.scalar.iter().copied().collect(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
+            color_outputs: color_outputs(&x.native.io, &x.outputs, &x.io.exports),
             interps: {
                 let mut m: HashMap<Site, &Interp> =
                     x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
@@ -516,6 +549,7 @@ struct Lower<'a> {
     descriptors: &'a HashMap<(Site, bool), &'a Source>,
     scalar: &'a HashMap<Site, Address>,
     exports: &'a HashMap<Site, &'a Export>,
+    color_outputs: &'a [Option<usize>; 8],
     interps: &'a HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
     /// Element strides read from the host's table by heap slot
@@ -3340,6 +3374,7 @@ impl<'a> Lower<'a> {
             descriptors: &fixed.descriptors,
             scalar: &fixed.scalar,
             exports: &fixed.exports,
+            color_outputs: &fixed.color_outputs,
             interps: &fixed.interps,
             handles: HashMap::new(),
             strides: HashMap::new(),
@@ -8329,6 +8364,11 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
+            if super::by_hash::current_lowering().bounded_scalar_reads
+                && !matches!(addr, V::Const(_))
+            {
+                self.note_slot(src);
+            }
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
@@ -10937,9 +10977,26 @@ impl<'a> Lower<'a> {
                     let f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     self.as_int(f)
                 } else if f16 {
-                    let f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    // omod, then clamp, before the one rounding to 16 bits (#4584);
+                    // op_sel[3] picks the destination half and the other half is kept.
+                    let mut f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    let Fields::Valu(v) = &inst.fields else {
+                        unreachable!()
+                    };
+                    if v.omod != 0 {
+                        let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(v.omod)];
+                        let k = self.s.m.f32(factor.to_bits());
+                        f = self.s.m.bin(c, Bin::Mul, f, k);
+                    }
+                    if v.clamp {
+                        f = self.unary(7, f);
+                    }
                     let lo = to_f16(self, f);
-                    self.low_half(inst, reg, lo)
+                    if v.opsel >> 3 & 1 == 0 {
+                        self.low_half(inst, reg, lo)
+                    } else {
+                        return self.write_half(inst, lo, None);
+                    }
                 } else if matches!(eval, Eval::Mode(1)) {
                     // The whole dword of a flat input: both halves.
                     let h = 2 * attribute.channel;
@@ -11705,10 +11762,8 @@ impl<'a> Lower<'a> {
                 break;
             }
             let found = match e.target {
-                Target::Color(n) => outputs
-                    .iter()
-                    .position(|o| o.kind == 16 && o.row == Some(u32::from(n)))
-                    .map(|id| (id, ch)),
+                Target::Color(n) => self.color_outputs.get(usize::from(n))
+                    .and_then(|&id| id.map(|id| (id, ch))),
                 Target::Position(0) => by_kind(3).map(|id| (id, ch)),
                 Target::Depth => match ch {
                     0 => by_kind(17)
@@ -13048,6 +13103,7 @@ mod user_zero_tests {
                 inputs: Vec::new(),
                 input_addr: 0,
                 db_shader_control: 0,
+                cb_shader_mask: 0xf,
                 patches: Vec::new(),
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),

@@ -59,4 +59,6 @@
     0x6871d6e4b3ac9a10, // CS_TransmissionVolumetrics (fallback)
     0xa10179ab7eda0dc3, // CS_TransmissionVolumetrics_VolumePortalsOnly (fallback)
     0x926c46bab3b86bd6, // CS_TransmissionVolumetricsSubmerged (fallback)
+    0xcbf9b65f2249ba96, // CS_CullWaterPatchesUsingCalmingInfo (#3531)
+    0xbad01f53f53248e5, // plane-shot LDS fault (131 dwords, #3531)
 ]
