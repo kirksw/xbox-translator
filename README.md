@@ -13,15 +13,6 @@ A **performance-first, evidence-driven fork** of [`gamingwithhomie/larp`](https:
 - **Zero guesswork or dead flags:** Every optimization is gated by Tracy / `LARP_CARD_TIMES` / Nsight profiling and verified with matched A/B benchmarks — anything neutral or slower is reverted.
 - **Drop-in compatible:** Uses the same saves, `settings.ini`, `controls.ini`, `mods\`, and warm shader cache layout as `gamingwithhomie/larp`.
 
-## What This Fork Does vs. Doesn't Do
-
-| What It **Does** | What It **Doesn't** Do |
-|---|---|
-| Eliminates CPU & D3D12 hitch sources (`CreateCommittedResource`, `heap_pass`, `pso_wait`, `COPY` queue stalls, background-thread preemption) | **Does not ship game files, assets, or binaries** — you must supply your own copy of the title |
-| Collapses GPU submission overhead (`LARP_HOSTLIST_FUSE`, `PreSubmitBatch` folding, ReBAR `GPU_UPLOAD` fed heap, `gpu_wait_ms = 0.00 ms`) | **Does not bundle a GUI launcher** or extra upscaler stacks like XeSS 3 / DLSS Ray Reconstruction (see [`skuza-oss/vodka`](https://github.com/skuza-oss/vodka) if you want those) |
-| Ports high-value visual, RT, and display fixes (`#5457` RT shaders, `#3260`/`#3261` mirror makeup, NVIDIA shadow mip offset, `#716`, `#5522`, water haloing, fast-turn motion vectors) | **Does not prioritize AMD/Linux-specific release packaging** — AMD RX 9000 and Linux/Proton users should use upstream [`gamingwithhomie/larp`](https://github.com/gamingwithhomie/larp) |
-| Documents every optimization, benchmark generation, and reverted experiment transparently | **Does not keep speculative tweaks** (e.g., async compute, barrier coalescing, `LARP_HOST_FLOAT`) that fail to deliver measured gains |
-
 ---
 
 ## Goal vs. Upstream
