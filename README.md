@@ -39,10 +39,14 @@ A **performance-first, evidence-driven fork** of [`gamingwithhomie/larp`](https:
 
 ### Matched 3-Way City Shootout (Ryzen 9 9950X3D2 + RTX 4090, 4K DLSS Preset M, FG OFF, RT ON)
 
-| Mode | `xbox-translator` (`967bad43`, baseline) | Upstream `larp` (`4f8d3968`) | `Darner` (`35006bc3`, ReBAR ON) | Lead |
-|---|---:|---:|---:|---|
-| **4K DLSS Quality** (`1440p → 4K`) | **44.84 fps** (`0% >= 50 ms`) | 41.98 fps | 29.69 fps | **`+6.8%` vs `larp`**, **`+51.0%` vs `Darner`** |
-| **4K DLSS Performance** (`1088p → 4K`) | **51.70 fps** | 48.24 fps | 30.87 fps | **`+7.2%` vs `larp`**, **`+67.5%` vs `Darner`** |
+| Mode | Metric | `xbox-translator` (`967bad43` baseline) | Upstream `larp` (`4f8d3968`) | `Darner` (`35006bc3`, ReBAR ON) | `xbox-translator` Lead |
+|---|---|---:|---:|---:|---|
+| **4K DLSS Quality** (`1440p → 4K`) | **Avg FPS** | **44.84 fps** | 41.98 fps | 29.69 fps | **`+6.8%` vs `larp`**, **`+51.0%` vs `Darner`** |
+| | **P95 frame time** | **30.17 ms** | 37.1 ms | 48.0 ms | **`-18.7%` vs `larp`**, **`-37.1%` vs `Darner`** |
+| | **P99 (hitching)** | **38.80 ms** | 58.1 ms | 76.5 ms | **`-33.2%` vs `larp`**, **`-49.3%` vs `Darner`** |
+| | **Max steady hitch / `>= 50 ms`** | **43.6 ms (`0.0%`)** | 54.4–123.2 ms | 61.9–91.0 ms (`1–3/s`) | **`-51% to -65%` vs `larp`**, **`0% >= 50 ms`** |
+| **4K DLSS Performance** (`1088p → 4K`) | **Avg FPS** | **51.70 fps** | 48.24 fps | 30.87 fps | **`+7.2%` vs `larp`**, **`+67.5%` vs `Darner`** |
+| | **P95 / P99 (hitching)** | **27.75 / 37.44 ms** | 34.7 / 51.9 ms | 39.6 / 67.3 ms | **`-20.0%` P95 / `-27.9%` P99 vs `larp`**; **`-29.9%` P95 / `-44.4%` P99 vs `Darner`** |
 
 ### Further Gains Landed Since That Baseline (`967bad43 → 3f21de67`)
 

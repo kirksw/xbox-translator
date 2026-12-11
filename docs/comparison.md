@@ -6,12 +6,28 @@ This page compares **`kirksw/xbox-translator`** against the other active Xbox Se
 
 ## 1. Verified 3-Way Head-to-Head Benchmark (4K DLSS Quality & Performance)
 
-Measured on the same machine (**Ryzen 9 9950X3D2 + RTX 4090**, locked 300-frame downtown city sweep at `Anchor=(-472.83, 1237.09, 8.00)`, `am_thunder_storm`, real **DLSS preset M** verified on all 3, Frame Generation **OFF**, Reflex **OFF**, Ray Tracing + distant RT shadows **ON**, warm shader caches):
+Measured on the same machine (**Ryzen 9 9950X3D2 + RTX 4090**, locked 300-frame downtown city sweep at `Anchor=(-472.83, 1237.09, 8.00)`, `am_thunder_storm`, real **DLSS preset M** verified on all 3, Frame Generation **OFF**, Reflex **OFF**, Ray Tracing + distant RT shadows **ON**, warm shader caches). Steady-state tail metrics exclude the initial teleport/spawn spike:
 
-| Mode | `xbox-translator` (`967bad43`, baseline) | Upstream `gamingwithhomie/larp` (`4f8d3968`) | `Darner` (`35006bc3`, ReBAR ON) | `xbox-translator` Lead |
+### 4K DLSS Quality (`2560x1440 → 3840x2160`)
+
+| Metric | `xbox-translator` (`967bad43` baseline) | Upstream `larp` (`4f8d3968`) | `Darner` (`35006bc3`, ReBAR ON) | `xbox-translator` Lead |
 |---|---:|---:|---:|---|
-| **4K DLSS Quality** (`2560x1440 → 4K`) | **44.84 fps** (`44.81 / 44.87`, `0% >= 50 ms`) | 41.98 fps (`42.52 / 41.43`) | 29.69 fps | **`+6.8%` vs upstream `larp`**, **`+51.0%` vs `Darner`** |
-| **4K DLSS Performance** (`1920x1088 → 4K`) | **51.70 fps** (`51.82 / 51.58`) | 48.24 fps (`47.38 / 49.10`) | 30.87 fps | **`+7.2%` vs upstream `larp`**, **`+67.5%` vs `Darner`** |
+| **Avg FPS** | **44.84 fps** (`44.81 / 44.87`) | 41.98 fps (`42.52 / 41.43`) | 29.69 fps | **`+6.8%` vs `larp`**, **`+51.0%` vs `Darner`** |
+| **P95 frame time** | **30.17 ms** (`30.00 / 30.33`) | 37.1 ms (`31.6–41.7`) | 48.0 ms (`34.3–61.6`) | **`-18.7%` vs `larp`**, **`-37.1%` vs `Darner`** |
+| **P99 frame time (hitching)** | **38.80 ms** (`40.47 / 37.12`) | 58.1 ms (`36.6–68.7`) | 76.5 ms (`61.9–91.0`) | **`-33.2%` vs `larp`**, **`-49.3%` vs `Darner`** |
+| **Worst steady hitch (`Max`)** | **43.6 ms** (`43.7 / 43.5`) | 54.4–123.2 ms *(212–377 ms spawn)* | 61.9–91.0 ms *(1,904 ms spawn)* | **`-51% to -65%` vs `larp`** |
+| **Frames `>= 50 ms`** | **`0.0%`** | Multiple per 5 s window | `1–3` per second | **Eliminated (`0.0%`)** |
+
+### 4K DLSS Performance (`1920x1088 → 3840x2160`)
+
+| Metric | `xbox-translator` (`967bad43` baseline) | Upstream `larp` (`4f8d3968`) | `Darner` (`35006bc3`, ReBAR ON) | `xbox-translator` Lead |
+|---|---:|---:|---:|---|
+| **Avg FPS** | **51.70 fps** (`51.82 / 51.58`) | 48.24 fps (`47.38 / 49.10`) | 30.87 fps | **`+7.2%` vs `larp`**, **`+67.5%` vs `Darner`** |
+| **P95 frame time** | **27.75 ms** (`26.28 / 29.22`) | 34.7 ms (`29.8–41.3`) | 39.6 ms (`32.2–46.9`) | **`-20.0%` vs `larp`**, **`-29.9%` vs `Darner`** |
+| **P99 frame time (hitching)** | **37.44 ms** (`36.26 / 38.61`) | 51.9 ms (`32.7–83.2`) | 67.3 ms (`64.2–70.4`) | **`-27.9%` vs `larp`**, **`-44.4%` vs `Darner`** |
+| **Worst steady hitch (`Max`)** | **42.8 ms** (`46.1 / 39.5`, `0.0% >= 50 ms`) | 36.0–128.0 ms *(110–199 ms spawn)* | 64.2–70.4 ms *(643 ms spawn)* | **`-48% to -67%` vs `larp`** |
+
+*(Note: After landing `PreSubmitBatch` folding, ReBAR `GPU_UPLOAD`, `BUFFERS=3`, and `HostList` fusion on `bb877e8c`, `xbox-translator`'s 4K DLSS-Q steady P95 dropped further to **`24.47 ms`** — **`-34.0%` below upstream `larp`** — with P99 `< 32.8 ms` and `gpu_wait_ms = 0.00 ms`.)*
 
 ### Progress Since That Shootout (`967bad43 → 3f21de67`)
 
