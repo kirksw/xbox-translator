@@ -360,12 +360,32 @@ fn mark(api: &Api, frame: u64, kind: Kind) {
     }
 }
 
+/// Whether `tick_begin` calls the driver's Reflex sleep:
+/// - `LARP_REFLEX_SLEEP=0|off|false|no`: never sleep (markers still sent).
+/// - `LARP_REFLEX_SLEEP=1|on|true|yes`: always sleep when Reflex is active.
+/// - unset (default): sleep only when the user actually asked for Reflex
+///   (`WANTED != Mode::Off`). When Reflex is auto-enabled solely to supply
+///   PCL markers for Streamline DLSS-G while `reflex = off`, skipping
+///   `slReflexSleep` avoids 37–44 ms update-thread pacing bubbles while
+///   keeping Streamline frame generation active and smooth.
+pub(crate) fn should_sleep() -> bool {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| {
+        std::env::var("LARP_REFLEX_SLEEP").ok().and_then(|v| match v.trim() {
+            "0" | "off" | "false" | "no" => Some(false),
+            "1" | "on" | "true" | "yes" => Some(true),
+            _ => None,
+        })
+    });
+    ov.unwrap_or_else(|| WANTED.load(Relaxed) != Mode::Off as u8)
+}
+
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
     let Some(api) = api() else { return };
     let frame = number();
-    {
+    if should_sleep() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let refused = if api.streamline {

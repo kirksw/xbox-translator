@@ -732,11 +732,23 @@ fn index(frame: u64) -> u32 {
 /// `slReflexSetOptions`: 0 off, 1 low latency, 2 with boost. The SL result.
 pub(crate) fn reflex_set(mode: u32) -> i32 {
     let Some(set) = FUNCTIONS.get().and_then(|f| f.reflex_set_options) else { return -1 };
+    // Enable marker-based optimization when Reflex sleep is active (measured
+    // -2.6 ms P95 / -4.3 ms P99 with sleep ON), and leave it off when sleep is
+    // skipped (`reflex = off` auto-enabled for Streamline PCL markers).
+    // Override explicitly with `LARP_REFLEX_USE_MARKERS=0|1`.
+    let use_markers = std::env::var("LARP_REFLEX_USE_MARKERS")
+        .ok()
+        .and_then(|v| match v.trim() {
+            "0" | "off" | "false" | "no" => Some(false),
+            "1" | "on" | "true" | "yes" => Some(true),
+            _ => None,
+        })
+        .unwrap_or_else(crate::reflex::should_sleep);
     let options = abi::ReflexOptions {
         base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
         mode,
         frame_limit_us: 0,
-        use_markers_to_optimize: false,
+        use_markers_to_optimize: use_markers,
         virtual_key: 0,
         id_thread: 0,
     };
@@ -972,7 +984,15 @@ pub(crate) fn after_present() {
     if code != 0 {
         return;
     }
-    FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
+    let shown = state.num_frames_actually_presented.max(1);
+    let prev_shown = FG_PER.swap(shown, Relaxed);
+    if shown != prev_shown {
+        tracing::info!(
+            shown_per_frame = shown,
+            status = format_args!("{:#x}", state.status),
+            "Streamline: DLSS Frame Generation active presentation rate changed"
+        );
+    }
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
     let before = FG_STATUS.swap(state.status, Relaxed);
     if state.status != before {

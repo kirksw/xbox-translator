@@ -145,9 +145,20 @@ pub(crate) fn record_frame(
         let should_exit = s.exit_on_stop;
         drop(s);
         if should_exit {
-            let code = if ok { 0 } else { 1 };
+            let code = if ok { 0u32 } else { 1u32 };
             tracing::info!(code, "bench: exiting (LARP_BENCH_EXIT=1)");
-            std::process::exit(code);
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            // Terminate immediately without running DLL_PROCESS_DETACH while
+            // title/Streamline/NGX threads are still active (avoids exit-time AVs
+            // in nvngx_dlssg.dll under Streamline).
+            unsafe {
+                windows_sys::Win32::System::Threading::TerminateProcess(
+                    windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                    code,
+                );
+            }
+            std::process::exit(code as i32);
         }
         return;
     }
