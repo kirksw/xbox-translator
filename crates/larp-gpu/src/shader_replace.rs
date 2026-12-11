@@ -154,6 +154,8 @@ struct File {
     /// validation) and was set.
     digest_set: bool,
     bindings: Vec<Binding>,
+    /// Its program uses native 16-bit types ([`uses_native_16bit`]).
+    native_16bit: bool,
     /// The structure views its `.views` file declares (none without one).
     views: Vec<View>,
     /// Its `.views` file has a `heap` line: it picks structures from the view heap.
@@ -164,6 +166,9 @@ struct File {
     wide: Option<Box<File>>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
+    /// Same program compiled with its diagnostic counters (`LARP_RT_COUNTS`,
+    /// `rt-counts/`): read, and used in its place, by a diagnostics build only.
+    counted: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -252,6 +257,15 @@ fn hash_file(hash: &mut blake3::Hasher, file: &File) {
         Some(od) => {
             hash.update(&[1]);
             hash_file(hash, od);
+        }
+    }
+    match &file.counted {
+        None => {
+            hash.update(&[0]);
+        }
+        Some(counted) => {
+            hash.update(&[1]);
+            hash_file(hash, counted);
         }
     }
 }
@@ -453,6 +467,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         usable = files.len(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
+        with_counters = files.values().filter(|f| f.counted.is_some()).count(),
         refused,
         "shader replacements: folder read"
     );
@@ -510,6 +525,15 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             )
             .map(Box::new);
             file.od = Some(Box::new(od));
+        }
+        if cfg!(feature = "diagnostics")
+            && let Some(mut counted) =
+                load_variant(&dir.join("rt-counts").join(&fname), file, "counters", refused)
+        {
+            counted.wide =
+                load_variant(&dir.join("rt-counts").join("heap-2097152").join(&fname), file, "counters wide", refused)
+                    .map(Box::new);
+            file.counted = Some(Box::new(counted));
         }
     }
 }
@@ -644,6 +668,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         return Err("it has a root signature of its own (RTS0); the host's is made from the translation".to_owned());
     }
     let bindings = bindings(&c)?;
+    let native_16bit = uses_native_16bit(&c);
     let digest = larp_shader::emit::container_digest(&bytes);
     let digest_set = bytes[4..20] != digest;
     if digest_set {
@@ -654,13 +679,38 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         bytes,
         digest_set,
         bindings,
+        native_16bit,
         views: Vec::new(),
         heap: false,
         interface: None,
         wide: None,
         od: None,
+        counted: None,
     };
     Ok(((hash, stage), file))
+}
+
+/// `SFI0`'s feature bit for native 16-bit (low precision) types, which dxc
+/// sets for a program compiled with `-enable-16bit-types` that uses them
+/// (`float16_t`, `uint16_t`).
+const SFI0_NATIVE_LOW_PRECISION: u64 = 1 << 18;
+
+/// Whether the container's program uses native 16-bit types (its `SFI0`
+/// feature bits), which only a device with native 16-bit shader operations
+/// runs.
+fn uses_native_16bit(c: &Container) -> bool {
+    c.part(FourCC::SFI0)
+        .and_then(|p| p.data.get(..8))
+        .is_some_and(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")) & SFI0_NATIVE_LOW_PRECISION != 0)
+}
+
+/// Why a replacement cannot run on the host device, if it cannot: its
+/// program uses native 16-bit types (`uses`) and the device reports no
+/// native 16-bit shader operations (`device`, `crate::host::native_16bit_ops`).
+fn device_refusal(uses: bool, device: Option<bool>) -> Option<&'static str> {
+    (uses && device == Some(false)).then_some(
+        "it uses native 16-bit types (float16_t) and the host device has no native 16-bit shader operations",
+    )
 }
 
 /// The resources a container binds by register (`PSV0`: the runtime
@@ -864,7 +914,8 @@ fn nvidia_shadow_policy(
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
-    let o3_variant = pick_heap_variant(base);
+    // A diagnostics build's counters variant, when it has one for the heap in use.
+    let o3_variant = base.counted.as_deref().and_then(pick_heap_variant).or_else(|| pick_heap_variant(base));
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
     let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
@@ -911,6 +962,16 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     } else {
         o3_variant?
     };
+    if let Some(why) = device_refusal(file.native_16bit, crate::host::native_16bit_ops()) {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(
+            hash,
+            stage,
+            file = %file.path.display(),
+            "shader replacement refused: {why}; the translation is used"
+        );
+        return None;
+    }
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -1208,5 +1269,35 @@ mod tests {
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(61742), false, true), NvidiaShadowPolicy::Skip);
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true), NvidiaShadowPolicy::Skip);
         assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
+    }
+
+    #[test]
+    fn the_native_low_precision_feature_bit_is_read_from_sfi0_and_enforced() {
+        let with_features = |flags: u64| {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(b"DXBC");
+            bytes.extend_from_slice(&[0; 16]);
+            bytes.extend_from_slice(&1u16.to_le_bytes());
+            bytes.extend_from_slice(&0u16.to_le_bytes());
+            bytes.extend_from_slice(&52u32.to_le_bytes());
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            bytes.extend_from_slice(&36u32.to_le_bytes());
+            bytes.extend_from_slice(b"SFI0");
+            bytes.extend_from_slice(&8u32.to_le_bytes());
+            bytes.extend_from_slice(&flags.to_le_bytes());
+            bytes
+        };
+        for flags in [0x4_0000, 0x4_0000 | 0x4000 | 0x2] {
+            assert!(super::uses_native_16bit(&super::Container::parse(&with_features(flags)).unwrap()));
+        }
+        for flags in [0, 0x4000 | 0x2, 0x10] {
+            assert!(!super::uses_native_16bit(&super::Container::parse(&with_features(flags)).unwrap()));
+        }
+        assert!(super::device_refusal(true, Some(false)).is_some_and(|why| why.contains("16-bit")));
+        assert_eq!(super::device_refusal(true, Some(true)), None);
+        assert_eq!(super::device_refusal(true, None), None);
+        for device in [Some(false), Some(true), None] {
+            assert_eq!(super::device_refusal(false, device), None);
+        }
     }
 }

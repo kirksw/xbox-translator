@@ -2411,6 +2411,14 @@ fn vkd3d_reports_faults() -> Option<String> {
 
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
+/// Whether the host device runs native 16-bit shader operations: `None`
+/// before the host device is made, or when the query failed.
+static NATIVE_16BIT: OnceLock<Option<bool>> = OnceLock::new();
+
+pub(crate) fn native_16bit_ops() -> Option<bool> {
+    NATIVE_16BIT.get().copied().flatten()
+}
+
 pub(crate) fn host() -> Option<&'static Host> {
     static HOST: OnceLock<Option<Host>> = OnceLock::new();
     HOST.get_or_init(|| match create() {
@@ -2584,17 +2592,25 @@ fn create() -> windows::core::Result<Host> {
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
         let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
-        if device
+        let native_16bit_supported = device
             .CheckFeatureSupport(
                 D3D12_FEATURE_D3D12_OPTIONS4,
                 (&raw mut o4).cast(),
                 size_of_val(&o4) as u32,
             )
             .is_ok()
-        {
-            let native_16bit = o4.Native16BitShaderOpsSupported.as_bool();
+            .then_some(o4.Native16BitShaderOpsSupported.as_bool());
+        let _ = NATIVE_16BIT.set(native_16bit_supported);
+        if let Some(native_16bit) = native_16bit_supported {
             tracing::info!(native_16bit, "host device: native 16-bit shader ops");
             larp_shader::emit::set_host_native16(native_16bit);
+            if !native_16bit {
+                tracing::warn!(
+                    "host device: no native 16-bit shader operations (D3D12_OPTIONS4.Native16BitShaderOpsSupported): \
+                     the shader replacements that use 16-bit floats are not used, and their programs run as translated, \
+                     which can be slower."
+                );
+            }
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
