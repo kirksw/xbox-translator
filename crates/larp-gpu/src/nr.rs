@@ -50,18 +50,15 @@ fn number<T: std::str::FromStr>(name: &str, default: T) -> T {
     std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
 }
 
-fn settings() -> Option<&'static Settings> {
-    static S: OnceLock<Option<Settings>> = OnceLock::new();
+fn settings() -> &'static Settings {
+    static S: OnceLock<Settings> = OnceLock::new();
     S.get_or_init(|| {
-        if !std::env::var("LARP_DLSS_NR").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true")) {
-            return None;
-        }
         let preset = match std::env::var("LARP_DLSS_NR_PRESET").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
             "a" | "1" => 1,
             "" | "b" | "2" | "default" => 2,
             _ => 2,
         };
-        let s = Settings {
+        Settings {
             intensity: number("LARP_DLSS_NR_INTENSITY", 1.0f32).clamp(0.0, 1.0),
             structure: number("LARP_DLSS_NR_STRUCTURE", 0.7f32).clamp(0.0, 1.0),
             tone: number("LARP_DLSS_NR_TONE", 0.3f32).clamp(0.0, 1.0),
@@ -70,7 +67,23 @@ fn settings() -> Option<&'static Settings> {
             preset,
             auto_mask: number("LARP_DLSS_NR_AUTOMASK", 1i32) != 0,
             feature: std::env::var("LARP_DLSS_NR_FEATURE").ok().and_then(|v| v.trim().parse().ok()),
-        };
+        }
+    })
+}
+
+/// Whether DLSS 5 neural rendering is currently enabled (0 unread, 1 off, 2 on).
+static ENABLED: AtomicU32 = AtomicU32::new(0);
+
+fn enabled() -> bool {
+    let v = ENABLED.load(Relaxed);
+    if v != 0 {
+        return v == 2;
+    }
+    let env_on = std::env::var("LARP_DLSS_NR").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+    let _ = ENABLED.compare_exchange(0, if env_on { 2 } else { 1 }, Relaxed, Relaxed);
+    let on = ENABLED.load(Relaxed) == 2;
+    if on {
+        let s = settings();
         tracing::info!(
             intensity = s.intensity,
             structure = s.structure,
@@ -81,9 +94,28 @@ fn settings() -> Option<&'static Settings> {
             auto_mask = s.auto_mask,
             "DLSS 5 neural rendering: on (LARP_DLSS_NR); made at the first upscaled frame"
         );
-        Some(s)
-    })
-    .as_ref()
+    }
+    on
+}
+
+/// Turns DLSS 5 neural rendering on or off live from the F10 menu or `settings.ini`.
+pub fn ask_enabled(on: bool) {
+    let prev = ENABLED.swap(if on { 2 } else { 1 }, Relaxed);
+    if on && prev != 2 {
+        let s = settings();
+        tracing::info!(
+            intensity = live(0, s.intensity),
+            structure = live(1, s.structure),
+            tone = live(2, s.tone),
+            skin = live(3, s.skin),
+            model = live(4, s.model as f32).round() as i32,
+            preset = if s.preset == 1 { "A" } else { "B" },
+            auto_mask = live(5, if s.auto_mask { 1.0 } else { 0.0 }) >= 0.5,
+            "DLSS 5 neural rendering: enabled"
+        );
+    } else if !on && prev == 2 {
+        tracing::info!("DLSS 5 neural rendering: disabled");
+    }
 }
 
 /// The F10 menu's live values (`ask`), as f32 bits; [`UNSET`]: the start's.
@@ -107,7 +139,7 @@ fn live(field: usize, start: f32) -> f32 {
 
 /// Whether neural rendering is asked for and has not given up.
 pub(crate) fn on() -> bool {
-    settings().is_some() && GIVEN_UP.get().is_none()
+    enabled() && GIVEN_UP.get().is_none()
 }
 
 /// Whether neural rendering has evaluated at least one frame and is active.
@@ -272,10 +304,10 @@ pub(crate) struct Frame {
 /// Records the model over `frame.output` into `list`, after DLSS's
 /// evaluation; the title's state is set again by its next draw.
 pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, ngx: &Ngx, frame: &Frame) {
-    let Some(s) = settings() else { return };
-    if GIVEN_UP.get().is_some() {
+    if !on() {
         return;
     }
+    let s = settings();
     let Some(host) = crate::host::host() else { return };
     // SAFETY: the host texture of the title's output, alive through this call.
     let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&frame.output) }) else { return };
@@ -390,8 +422,8 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, ngx: &Ngx,
 
 /// For the settings menu and the log.
 pub fn status() -> String {
-    if settings().is_none() {
-        return "Off at startup (set LARP_DLSS_NR=1 with nvngx_dlssnr.dll in LARP_DLSS_PATH).".to_owned();
+    if !enabled() {
+        return String::new();
     }
     match GIVEN_UP.get() {
         Some(why) => format!("DLSS 5 neural rendering is off: {why}."),

@@ -60,6 +60,8 @@ pub enum Target {
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
+    /// DLSS 5 neural rendering on/off (`larp_gpu::nr::ask_enabled`): 0 off, 1 on.
+    NrEnabled,
     /// One of DLSS 5 neural rendering's strengths, changed live (`larp_gpu::nr::ask`):
     /// `field` 0 intensity, 1 structure, 2 tone, 3 characters, 4 look (model), 5 auto mask.
     NrLive { field: u8 },
@@ -89,6 +91,7 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::NrEnabled => Some("off"),
             Target::NrLive { field: 0 } => Some("1.00"),
             Target::NrLive { field: 1 } => Some("0.70"),
             Target::NrLive { field: 2 } => Some("0.30"),
@@ -117,6 +120,7 @@ impl Target {
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Language
+            | Target::NrEnabled
             | Target::NrLive { .. } => false,
         }
     }
@@ -375,6 +379,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_EXPOSURE"),
+    },
+    Setting {
+        key: "dlss_nr",
+        page: Page::Picture,
+        label: "DLSS 5 neural rendering",
+        about: "Toggle DLSS 5 3D-Guided Neural Rendering live (requires nvngx_dlssnr.dll in LARP_DLSS_PATH and DLSS upscaling).",
+        target: Target::NrEnabled,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_DLSS_NR"),
     },
     Setting {
         key: "dlss_nr_intensity",
