@@ -352,6 +352,7 @@ impl PreSubmitBatch {
                 }
             }
             PreSubmitPost::Mips { seen, shows, buffers } => {
+                let _z = larp_tracy::zone!("pre_batch: post Mips");
                 let t_tex = hitch_on.then(std::time::Instant::now);
                 for h in &seen {
                     h.drained();
@@ -380,6 +381,7 @@ impl PreSubmitBatch {
                 }
             }
             PreSubmitPost::TextureDrain { sent, uploads, mirrors } => {
+                let _z = larp_tracy::zone!("pre_batch: post TextureDrain");
                 let t_tex = hitch_on.then(std::time::Instant::now);
                 for h in &sent {
                     h.set_sent(number);
@@ -397,6 +399,7 @@ impl PreSubmitBatch {
                 }
             }
             PreSubmitPost::TextureFinish => {
+                let _z = larp_tracy::zone!("pre_batch: post TextureFinish");
                 let t_tex = hitch_on.then(std::time::Instant::now);
                 Host::texture_send_finish();
                 if let Some(t) = t_tex {

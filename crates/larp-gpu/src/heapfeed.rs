@@ -553,9 +553,14 @@ impl Feed {
                 }
             }
             let scratch_off = self.direct_scratch.len();
-            self.direct_scratch.resize(scratch_off + byte_len, 0);
-            // SAFETY: `direct_scratch` is cached RAM of length `scratch_off + byte_len`.
-            take(from, unsafe { self.direct_scratch.as_mut_ptr().add(scratch_off) }, byte_len);
+            self.direct_scratch.reserve(byte_len);
+            // SAFETY: `direct_scratch` has capacity for `scratch_off + byte_len`
+            // bytes, and `take()` initializes every byte of `[scratch_off..scratch_off + byte_len]`
+            // (copying or zero-filling on fault) before `set_len` exposes them.
+            unsafe {
+                take(from, self.direct_scratch.as_mut_ptr().add(scratch_off), byte_len);
+                self.direct_scratch.set_len(scratch_off + byte_len);
+            }
             #[cfg(feature = "diagnostics")]
             if let Some(model) = &mut self.model {
                 model[from - start..to - start]
@@ -1925,6 +1930,50 @@ const DIRECT_WRITES_RETAIN_CAP: usize = 16_384;
 /// submit stall can never grow pending RAM without bound.
 const DIRECT_SCRATCH_HARD_CAP: usize = 32 << 20;
 
+/// Copies `len` bytes from cached RAM `src` into write-combined ReBAR VRAM `dst`
+/// using AVX2 non-temporal streaming stores (`_mm256_stream_si256`) on the
+/// 32-byte aligned body so PCIe WC buffers fill at full line width without
+/// polluting CPU caches. Caller must issue `_mm_sfence()` after all writes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn stream_copy_avx2(src: *const u8, dst: *mut u8, len: usize) {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_stream_si256};
+    let mut off = 0usize;
+    let mis = (dst as usize) & 31;
+    if mis != 0 {
+        let head = (32 - mis).min(len);
+        // SAFETY: `off == 0`, `head <= len`, both buffers valid for `len`.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, head) };
+        off = head;
+    }
+    while off + 128 <= len {
+        // SAFETY: `dst.add(off)` is 32-byte aligned and `off + 128 <= len`.
+        unsafe {
+            let v0 = _mm256_loadu_si256(src.add(off).cast::<__m256i>());
+            let v1 = _mm256_loadu_si256(src.add(off + 32).cast::<__m256i>());
+            let v2 = _mm256_loadu_si256(src.add(off + 64).cast::<__m256i>());
+            let v3 = _mm256_loadu_si256(src.add(off + 96).cast::<__m256i>());
+            _mm256_stream_si256(dst.add(off).cast::<__m256i>(), v0);
+            _mm256_stream_si256(dst.add(off + 32).cast::<__m256i>(), v1);
+            _mm256_stream_si256(dst.add(off + 64).cast::<__m256i>(), v2);
+            _mm256_stream_si256(dst.add(off + 96).cast::<__m256i>(), v3);
+        }
+        off += 128;
+    }
+    while off + 32 <= len {
+        // SAFETY: `dst.add(off)` is 32-byte aligned and `off + 32 <= len`.
+        unsafe {
+            let v = _mm256_loadu_si256(src.add(off).cast::<__m256i>());
+            _mm256_stream_si256(dst.add(off).cast::<__m256i>(), v);
+        }
+        off += 32;
+    }
+    if off < len {
+        // SAFETY: remaining tail `len - off < 32`.
+        unsafe { std::ptr::copy_nonoverlapping(src.add(off), dst.add(off), len - off) };
+    }
+}
+
 /// Flushes `writes` (in chronological `seq` order) from `scratch` into `dst`
 /// (persistently mapped ReBAR `GPU_UPLOAD` VRAM) in O(N) time with exact
 /// last-writer-wins semantics, then drains x86 write-combining buffers with
@@ -1933,6 +1982,11 @@ fn flush_direct_writes(dst: *mut u8, writes: &[SmallWrite], scratch: &[u8]) {
     if writes.is_empty() {
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = {
+        static HAS_AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *HAS_AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+    };
     for w in writes {
         if w.len == 0 {
             continue;
@@ -1940,11 +1994,14 @@ fn flush_direct_writes(dst: *mut u8, writes: &[SmallWrite], scratch: &[u8]) {
         // SAFETY: `dst` is mapped GPU_UPLOAD VRAM covering `[w.at, w.at + w.len)`,
         // and `scratch[w.scratch_off..w.scratch_off + w.len]` is in bounds.
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                scratch.as_ptr().add(w.scratch_off),
-                dst.add(w.at as usize),
-                w.len,
-            );
+            let s = scratch.as_ptr().add(w.scratch_off);
+            let d = dst.add(w.at as usize);
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 && w.len >= 64 {
+                stream_copy_avx2(s, d, w.len);
+                continue;
+            }
+            std::ptr::copy_nonoverlapping(s, d, w.len);
         }
     }
     #[cfg(target_arch = "x86_64")]
@@ -1969,10 +2026,16 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
             writes: Vec::new(),
             scratch: Vec::new(),
         });
-        let mut flusher = DIRECT_FLUSH.lock().unwrap_or_else(|e| e.into_inner());
+        let mut flusher = {
+            let _z = larp_tracy::zone!("heapfeed: direct_flush lock");
+            DIRECT_FLUSH.lock().unwrap_or_else(|e| e.into_inner())
+        };
         flusher.writes.clear();
         flusher.scratch.clear();
-        let mut guard = feed();
+        let mut guard = {
+            let _z = larp_tracy::zone!("heapfeed: feed lock");
+            feed()
+        };
         if let Some(direct) = guard.heap.as_ref().and_then(|h| h.direct_ptr) {
             std::mem::swap(&mut flusher.writes, &mut guard.direct_pending);
             std::mem::swap(&mut flusher.scratch, &mut guard.direct_scratch);
@@ -1980,6 +2043,7 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
             INCOMPLETE.store(false, Ordering::Release);
             drop(guard);
             if !flusher.writes.is_empty() {
+                let _z = larp_tracy::zone!("heapfeed: flush_direct_writes");
                 flush_direct_writes(direct as *mut u8, &flusher.writes, &flusher.scratch);
             }
             flusher.writes.clear();
