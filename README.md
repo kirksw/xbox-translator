@@ -40,6 +40,7 @@ A **performance-first, evidence-driven fork** of [`gamingwithhomie/larp`](https:
 | Page | What It Covers |
 |---|---|
 | **[Performance Evolution (`PERFORMANCE.md`)](PERFORMANCE.md)** | Commit-by-commit measured FPS, P95/P99, `prep_ms`, and `gpu_wait_ms` gains + every tested & reverted experiment |
+| **[Benchmarking Methodology (`docs/benchmarking-methodology.md`)](docs/benchmarking-methodology.md)** | How our test harness evolved (manual logs → deterministic orbit → 26k-draw `city_drive`) + strict A/B rules |
 | **[Fork Comparison (`docs/comparison.md`)](docs/comparison.md)** | Head-to-head benchmarks and feature/architecture matrix vs. upstream `larp`, `vodka`, and `Darner` |
 | **[Architecture & Optimizations (`docs/architecture-and-optimizations.md`)](docs/architecture-and-optimizations.md)** | Deep dive into `LARP_THIN`, `HostList` fusion, ReBAR `GPU_UPLOAD`, `PreSubmitBatch` folding, fresh heaps, `LARP_BG_ISOLATE`, and recommended env vars |
 | **[Setup, Quick Start & Save Migration](docs/setup-and-quickstart.md)** | Folder layout, `nv-profile --mb 2048`, VRAM presets (`series-s` / `series-x`), and save transfers |

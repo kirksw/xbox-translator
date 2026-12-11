@@ -8,7 +8,7 @@ This document tracks the measured, commit-by-commit performance evolution of `ki
 
 - **Phase 1 (30 fps floor & CPU hitch elimination):** Intel i7-12700K + NVIDIA RTX 4090, 4K DLSS Quality (`2560x1440 → 3840x2160`, preset M), Frame Generation **OFF**, Reflex **OFF**, Ray Tracing + distant RT shadows **ON**.
 - **Phase 2 (4K DLSS-Q throughput & GPU/submission pipeline):** AMD Ryzen 9 9950X3D2 (`bound="0-15"` CCD0, `bg="16-31"` CCD1 via `LARP_BG_ISOLATE=1`) + NVIDIA RTX 4090, `nv-profile --mb 2048`, 4K DLSS Quality, FG **OFF**, Reflex **OFF**, RT + distant RT shadows **ON**, `LARP_THIN_THREADS=6`.
-- **Benchmarks:**
+- **Benchmarks** *(see [`docs/benchmarking-methodology.md`](docs/benchmarking-methodology.md) for the full Gen 1 → Gen 3 harness evolution and A/B rules)*:
   1. **City Orbit (`Bench-Xbox`, 300 ticks):** Deterministic downtown anchor (`-472.83, 1237.09, 8.00`), 24 vehicles + 20 peds, `am_thunder_storm`.
   2. **Heavy `city_drive` (`Bench-Xbox`, 600 ticks, introduced 2026-12-11):** ~900 m elevated downtown skyline/avenue loop with continuous `SET_FOCUS_POS_AND_VEL` streaming, 36 vehicles + 28 peds, `75°` FOV (`95.7%` live gameplay `>= 1k` draws, median `5,900` draws, peaks **`19,985–26,274` draws**).
 
