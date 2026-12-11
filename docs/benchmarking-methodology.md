@@ -2,7 +2,7 @@
 
 Measuring a real-time Xbox Series → D3D12 translation layer is notoriously easy to get wrong: raw average FPS hides 50–200 ms hitches, background shader compilation skews runs, and short camera loops miss heavy city streaming loads.
 
-This page documents how our benchmarking methodology evolved across **three distinct generations** — and why numbers from different generations should **never** be compared directly against each other.
+This page documents how our benchmarking methodology evolved across **three distinct generations** — and why numbers from different generations should **never** be compared directly against each other. To run the exact benchmark yourself, see **[`tools/bench/README.md`](../tools/bench/README.md)**.
 
 ---
 
