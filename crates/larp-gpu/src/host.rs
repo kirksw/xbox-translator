@@ -12911,6 +12911,15 @@ impl Host {
     /// the card's own memory and then for the PC's memory shared with the
     /// card, the budget, the use, what could still be reserved and what
     /// is reserved (the layer reserves none).
+    /// The host adapter's description string, or empty if unavailable.
+    pub(crate) fn adapter_name(&self) -> String {
+        let Some(adapter) = self.adapter.as_ref() else { return String::new() };
+        // SAFETY: plain query of a live adapter.
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else { return String::new() };
+        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        String::from_utf16_lossy(&desc.Description[..end])
+    }
+
     pub(crate) fn video_memory_groups(&self) -> Option<[[u64; 4]; 2]> {
         let adapter = self.adapter.as_ref()?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();

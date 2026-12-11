@@ -63,6 +63,17 @@ pub enum Band {
     /// scale). The row is three pixels higher than the bar. Its spans are
     /// not drawn.
     Meter { parts: Vec<(u16, [u8; 3])>, mark: Option<u16>, thick: u8 },
+    /// A section's heading: text spans with a short accent bar before it and a
+    /// thin rule under the row.
+    Section,
+    /// A row whose spans are drawn (label at start, value at end) with a bar
+    /// between columns `from` and `to`: a dim track, parts laid from the left
+    /// (length in 65,535ths of the track + RGB), and an optional light mark.
+    Gauge { from: u16, to: u16, parts: Vec<(u16, [u8; 3])>, mark: Option<u16> },
+    /// A graph `rows` rows high: stacked bars, oldest first, newest at the
+    /// right (each part's height in 255ths of the graph + RGB), with horizontal
+    /// reference lines labelled at the right. Its spans are not drawn.
+    Graph { bars: Vec<Vec<(u8, [u8; 3])>>, rows: u8, lines: Vec<(u8, String)> },
 }
 
 /// Text at a column of the panel's grid.
@@ -236,6 +247,7 @@ const TITLE_BAND: [u8; 3] = [26, 32, 46];
 const SELECTED_BAND: [u8; 3] = [36, 54, 86];
 const RULE: [u8; 3] = [46, 54, 70];
 const MARK: [u8; 3] = [238, 241, 246];
+const ACCENT: [u8; 3] = [255, 110, 120];
 
 fn tone(tone: Tone) -> [u8; 3] {
     match tone {
@@ -255,7 +267,10 @@ fn row_height(band: &Band, look: &Look) -> u32 {
         Band::Title => TITLE_H,
         Band::Rule => RULE_H,
         Band::Bars(_) | Band::Head => 2 * look.row,
+        Band::Section => look.row + 6,
         Band::Meter { thick, .. } => u32::from(*thick) + 3,
+        Band::Graph { rows, .. } => u32::from(*rows).max(1) * look.row,
+        Band::Gauge { .. } => look.row,
         Band::Plain | Band::Selected => look.row,
     }
 }
@@ -365,6 +380,64 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 if let Some(mark) = mark {
                     let x = along(u64::from(*mark)).min(right - one);
                     fill(x, y0, x + one, y1, MARK);
+                }
+                y += rh;
+                continue;
+            }
+            Band::Section => {
+                let bar_l = px(look.margin.saturating_sub(8));
+                fill(bar_l, px(y + 6), bar_l + px(3).max(1), px(y + rh - 6), ACCENT);
+                fill(px(look.margin), y1 - one, width - px(look.margin), y1, RULE);
+            }
+            Band::Gauge { from, to, parts, mark } => {
+                let col = |c: u16| px(look.margin + u32::from(c) * CELL_W);
+                let (left, right) = (col(*from), col(*to).max(col(*from) + one));
+                let mid = y + rh / 2;
+                let (top, bottom) = (px(mid.saturating_sub(2)), px(mid + 2).max(px(mid.saturating_sub(2)) + one));
+                fill(left, top, right, bottom, RULE);
+                let along = |at: u64| left + (at * u64::from(right - left) / u64::from(u16::MAX)) as u32;
+                let mut at = 0u64;
+                for &(len, colour) in parts {
+                    let next = (at + u64::from(len)).min(u64::from(u16::MAX));
+                    fill(along(at), top, along(next), bottom, colour);
+                    at = next;
+                }
+                if let Some(mark) = mark {
+                    let x = along(u64::from(*mark)).min(right - one);
+                    fill(x, px(mid.saturating_sub(4)), x + one, px(mid + 4), MARK);
+                }
+            }
+            Band::Graph { bars, lines, .. } => {
+                let (left, right) = (look.margin, w - look.margin - 6 * CELL_W);
+                let base = y + rh - 1;
+                fill(px(left), px(base), px(right), y1, RULE);
+                let mut last_label: Option<u32> = None;
+                for (level, label) in lines {
+                    let ly = base.saturating_sub(u32::from(*level) * (rh - 2) / 255);
+                    fill(px(left), px(ly), px(right), px(ly) + one, RULE);
+                    let col = (right - look.margin) / CELL_W + 1;
+                    let ty = ly.saturating_sub(GLYPH_H / 2).max(y);
+                    if last_label.is_none_or(|l| l.abs_diff(ty) >= GLYPH_H) {
+                        texts.push((col, ty, 1, label.as_str(), tone(Tone::Dim)));
+                        last_label = Some(ty);
+                    }
+                }
+                let span = right - left;
+                let shown = bars.len().min((span / 2) as usize);
+                let n = shown.max(1) as u32;
+                for (i, parts) in bars[bars.len() - shown..].iter().enumerate() {
+                    let x = left + (i as u32 * span) / n;
+                    let x_end = (left + ((i as u32 + 1) * span) / n).saturating_sub(1).max(x + 1);
+                    let mut at = base;
+                    for &(tall, colour) in parts {
+                        let h = u32::from(tall) * (rh - 2) / 255;
+                        if h == 0 {
+                            continue;
+                        }
+                        let top = at.saturating_sub(h).max(y + 1);
+                        fill(px(x), px(top), px(x_end), px(at), colour);
+                        at = top;
+                    }
                 }
                 y += rh;
                 continue;

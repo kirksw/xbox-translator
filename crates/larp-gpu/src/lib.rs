@@ -91,6 +91,7 @@ pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
+pub mod nr;
 pub mod overlay;
 mod output_mode;
 pub mod pipeline;

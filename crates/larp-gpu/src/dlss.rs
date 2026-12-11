@@ -1495,6 +1495,25 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
+            // DLSS 5's neural rendering on the upscaled picture, before sharpening.
+            if crate::nr::on() {
+                crate::nr::record(
+                    list,
+                    state,
+                    ngx,
+                    &crate::nr::Frame {
+                        output: out,
+                        depth,
+                        vectors,
+                        render,
+                        upscale,
+                        vectors_scale: scale,
+                        jitter,
+                        reset,
+                        depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
+                    },
+                );
+            }
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.

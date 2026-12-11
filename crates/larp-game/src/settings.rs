@@ -60,6 +60,9 @@ pub enum Target {
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
+    /// One of DLSS 5 neural rendering's strengths, changed live (`larp_gpu::nr::ask`):
+    /// `field` 0 intensity, 1 structure, 2 tone, 3 characters, 4 look (model), 5 auto mask.
+    NrLive { field: u8 },
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -86,6 +89,13 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::NrLive { field: 0 } => Some("1.00"),
+            Target::NrLive { field: 1 } => Some("0.70"),
+            Target::NrLive { field: 2 } => Some("0.30"),
+            Target::NrLive { field: 3 } => Some("0.50"),
+            Target::NrLive { field: 4 } => Some("a"),
+            Target::NrLive { field: 5 } => Some("on"),
+            Target::NrLive { .. } => Some("default"),
         }
     }
 
@@ -106,7 +116,8 @@ impl Target {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
-            | Target::Language => false,
+            | Target::Language
+            | Target::NrLive { .. } => false,
         }
     }
 }
@@ -364,6 +375,90 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_EXPOSURE"),
+    },
+    Setting {
+        key: "dlss_nr_intensity",
+        page: Page::Picture,
+        label: "DLSS 5 intensity",
+        about: "How much of DLSS 5 neural rendering shows (live; requires LARP_DLSS_NR=1 and nvngx_dlssnr.dll).",
+        target: Target::NrLive { field: 0 },
+        choices: &[
+            c("0.00", 0.0), c("0.05", 0.05), c("0.10", 0.10), c("0.15", 0.15), c("0.20", 0.20),
+            c("0.25", 0.25), c("0.30", 0.30), c("0.35", 0.35), c("0.40", 0.40), c("0.45", 0.45),
+            c("0.50", 0.50), c("0.55", 0.55), c("0.60", 0.60), c("0.65", 0.65), c("0.70", 0.70),
+            c("0.75", 0.75), c("0.80", 0.80), c("0.85", 0.85), c("0.90", 0.90), c("0.95", 0.95),
+            c("1.00", 1.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_DLSS_NR_INTENSITY"),
+    },
+    Setting {
+        key: "dlss_nr_structure",
+        page: Page::Picture,
+        label: "DLSS 5 structure",
+        about: "Surface detail DLSS 5 adds (live).",
+        target: Target::NrLive { field: 1 },
+        choices: &[
+            c("0.00", 0.0), c("0.05", 0.05), c("0.10", 0.10), c("0.15", 0.15), c("0.20", 0.20),
+            c("0.25", 0.25), c("0.30", 0.30), c("0.35", 0.35), c("0.40", 0.40), c("0.45", 0.45),
+            c("0.50", 0.50), c("0.55", 0.55), c("0.60", 0.60), c("0.65", 0.65), c("0.70", 0.70),
+            c("0.75", 0.75), c("0.80", 0.80), c("0.85", 0.85), c("0.90", 0.90), c("0.95", 0.95),
+            c("1.00", 1.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_DLSS_NR_STRUCTURE"),
+    },
+    Setting {
+        key: "dlss_nr_tone",
+        page: Page::Picture,
+        label: "DLSS 5 tone",
+        about: "How much DLSS 5 changes the lighting (live).",
+        target: Target::NrLive { field: 2 },
+        choices: &[
+            c("0.00", 0.0), c("0.05", 0.05), c("0.10", 0.10), c("0.15", 0.15), c("0.20", 0.20),
+            c("0.25", 0.25), c("0.30", 0.30), c("0.35", 0.35), c("0.40", 0.40), c("0.45", 0.45),
+            c("0.50", 0.50), c("0.55", 0.55), c("0.60", 0.60), c("0.65", 0.65), c("0.70", 0.70),
+            c("0.75", 0.75), c("0.80", 0.80), c("0.85", 0.85), c("0.90", 0.90), c("0.95", 0.95),
+            c("1.00", 1.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_DLSS_NR_TONE"),
+    },
+    Setting {
+        key: "dlss_nr_skin",
+        page: Page::Picture,
+        label: "DLSS 5 characters",
+        about: "Structure strength on characters when DLSS 5 auto mask is on (live).",
+        target: Target::NrLive { field: 3 },
+        choices: &[
+            c("0.00", 0.0), c("0.05", 0.05), c("0.10", 0.10), c("0.15", 0.15), c("0.20", 0.20),
+            c("0.25", 0.25), c("0.30", 0.30), c("0.35", 0.35), c("0.40", 0.40), c("0.45", 0.45),
+            c("0.50", 0.50), c("0.55", 0.55), c("0.60", 0.60), c("0.65", 0.65), c("0.70", 0.70),
+            c("0.75", 0.75), c("0.80", 0.80), c("0.85", 0.85), c("0.90", 0.90), c("0.95", 0.95),
+            c("1.00", 1.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_DLSS_NR_SKIN"),
+    },
+    Setting {
+        key: "dlss_nr_model",
+        page: Page::Picture,
+        label: "DLSS 5 look",
+        about: "NVIDIA's three DLSS 5 neural rendering looks: a, b, or c (live).",
+        target: Target::NrLive { field: 4 },
+        choices: &[c("a", 0.0), c("b", 1.0), c("c", 2.0)],
+        when: When::Now,
+        env: Some("LARP_DLSS_NR_MODEL"),
+    },
+    Setting {
+        key: "dlss_nr_automask",
+        page: Page::Picture,
+        label: "DLSS 5 auto mask",
+        about: "Automatically detect characters for separate skin structure strength (live).",
+        target: Target::NrLive { field: 5 },
+        choices: &[c("on", 1.0), c("off", 0.0)],
+        when: When::Now,
+        env: Some("LARP_DLSS_NR_AUTOMASK"),
     },
     Setting {
         key: "frame_generation",
