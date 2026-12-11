@@ -1,23 +1,20 @@
-//! Compact performance overlay in the output's top-left corner
-//! ([`super::show_in_corner`]), toggled with F9 (`LARP_PERF_OVERLAY=1` at
-//! startup). Reorganized after `cuddlyblanket/larp-frontier` (`31aee8d`):
-//! - Head: large FPS (with FG presented rate in brackets), frame time, 1% low
-//! - Full-width 3-row frame-time graph with 100/60/30 fps lines + single-row
-//!   P50 / P95 / P99 / MAX summary
-//! - Compact GPU busy gauge + GPU/CPU bound indicator
-//! - Display: HDR/SDR, Frame Gen (NGX / Streamline / FSR / MVFG), DLSS 5
-//! - Compact Memory: stacked VRAM gauge with pool breakdown 2-per-row, RAM,
-//!   and process resident RAM
-//! - Renderer: pipelines, compiling queue, GPU copies, session uptime
-//! - Footer: GPU name + load %, CPU name + load % + frame counter
+//! Performance overlay in the output's top-left corner
+//! ([`super::show_in_corner`]), cycled with F9:
+//! - Press 1 (**Compact**, or `LARP_PERF_OVERLAY=1`): tiny 30-column HUD with
+//!   large FPS (+ FG output FPS), frame time, 2-row frame-time graph, P95/P99/1%,
+//!   and GPU % / VRAM summary.
+//! - Press 2 (**Full**, or `LARP_PERF_OVERLAY=full|2`): full 46-column panel
+//!   with 100/60/30 fps graph, P50/P95/P99/MAX, GPU bound gauge, Display,
+//!   2-per-row VRAM pool breakdown, RAM, Renderer, and GPU/CPU footer.
+//! - Press 3 (**Off**): hidden.
 //!
 //! Hidden, a present reads one atomic. Shown, each frame records its interval
 //! and the panel rebuilds 4×/s with zero locks on the submission path.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// Toggles of the panel so far, odd while it shows; [`UNREAD`] until the
-/// environment was read.
+/// Current overlay mode (`mode % 3`: `0` off, `1` compact, `2` full);
+/// [`UNREAD`] until the environment was read.
 static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
 const UNREAD: u32 = u32::MAX;
 
@@ -26,19 +23,27 @@ fn toggles() -> u32 {
     if t != UNREAD {
         return t;
     }
-    let on = std::env::var("LARP_PERF_OVERLAY").is_ok_and(|v| !matches!(v.trim(), "" | "0"));
-    let _ = TOGGLES.compare_exchange(UNREAD, u32::from(on), Ordering::AcqRel, Ordering::Acquire);
+    let initial = match std::env::var("LARP_PERF_OVERLAY").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "off" | "false" | "no" => 0,
+        "2" | "full" | "detailed" => 2,
+        _ => 1,
+    };
+    let _ = TOGGLES.compare_exchange(UNREAD, initial, Ordering::AcqRel, Ordering::Acquire);
     TOGGLES.load(Ordering::Acquire)
 }
 
-/// Shows the panel if it is hidden, hides it if it shows.
+/// Cycles the performance overlay: Off → Compact → Full → Off.
 pub fn toggle() {
     toggles();
     // Under the sampler's lock, so that a panel being made as it is hidden
     // is not shown after.
-    let _sampler = sampler::lock();
-    if TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1) % 2 == 0 {
+    let mut sampler = sampler::lock();
+    let next = TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    if next % 3 == 0 {
         super::hide_corner();
+    } else if let Some(s) = sampler.as_mut() {
+        // Immediately redraw in the new mode without losing frame history.
+        s.redraw_mode(next % 3);
     }
 }
 
@@ -80,6 +85,7 @@ mod sampler {
     use crate::hostmem::{Place, Pool};
 
     const COLUMNS: u16 = 46;
+    const COMPACT_COLUMNS: u16 = 30;
     const GRAPH: usize = COLUMNS as usize * 4;
     const REFRESH: Duration = Duration::from_millis(250);
     const RATE_OVER_MS: f32 = 1000.0;
@@ -88,7 +94,8 @@ mod sampler {
     const PRESENT_SAMPLES: usize = 5;
 
     pub(super) struct Sampler {
-        toggles: u32,
+        /// Epoch (`toggles / 3`): resets history only when toggled back on from off.
+        epoch: u32,
         last: Instant,
         times: VecDeque<f32>,
         minute: VecDeque<f32>,
@@ -105,18 +112,20 @@ mod sampler {
 
     /// One of the title's frames reached the host's present.
     pub(crate) fn frame() {
-        if toggles() % 2 == 0 {
+        if toggles() % 3 == 0 {
             return;
         }
         let mut held = lock();
         let t = TOGGLES.load(Ordering::Acquire);
-        if t % 2 == 0 {
+        let mode = t % 3;
+        if mode == 0 {
             return;
         }
+        let epoch = t / 3;
         let now = Instant::now();
-        if held.as_ref().is_none_or(|s| s.toggles != t) {
+        if held.as_ref().is_none_or(|s| s.epoch != epoch) {
             *held = Some(Sampler {
-                toggles: t,
+                epoch,
                 last: now,
                 times: VecDeque::with_capacity(GRAPH + 1),
                 minute: VecDeque::new(),
@@ -147,7 +156,7 @@ mod sampler {
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
-        super::super::show_in_corner(s.panel());
+        super::super::show_in_corner(if mode == 1 { s.compact_panel() } else { s.panel() });
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
@@ -350,6 +359,134 @@ mod sampler {
     }
 
     impl Sampler {
+        pub(super) fn redraw_mode(&mut self, mode: u32) {
+            if self.refreshed.is_some() {
+                super::super::show_in_corner(if mode == 1 { self.compact_panel() } else { self.panel() });
+            }
+        }
+
+        /// Minimal 30-column corner HUD (F9 press 1): FPS (+ FG), ms, 2-row
+        /// frame-time graph, P95/P99/1% low, and GPU % / VRAM summary.
+        fn compact_panel(&self) -> Panel {
+            let right_c = |text: String, tone: Tone| {
+                let col = COMPACT_COLUMNS.saturating_sub(larp_core::i18n::display_width(&text) as u16);
+                span(col, text, tone)
+            };
+            let each = crate::dlssfg::generated_each();
+            let sl_per = crate::slfg::shown_per_frame();
+            let shown = match (self.presents.front(), self.presents.back()) {
+                (Some(&(t0, c0)), Some(&(t1, c1))) if (each > 0 || sl_per > 1) && t1 > t0 => {
+                    let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
+                    Some(if sl_per > 1 { rate * f64::from(sl_per) } else { rate })
+                }
+                _ => None,
+            };
+            let (mut n, mut sum) = (0u32, 0.0f32);
+            for &ms in self.times.iter().rev() {
+                if sum >= RATE_OVER_MS {
+                    break;
+                }
+                (n, sum) = (n + 1, sum + ms);
+            }
+            let frame_ms = (n > 0).then(|| sum / n as f32);
+            let longest = self.times.iter().copied().fold(0.0f32, f32::max);
+            let mut rows = Vec::new();
+
+            // Row 1: Large FPS (+ FG in brackets) + frame time
+            let mut head = Vec::new();
+            match frame_ms {
+                Some(ms) => {
+                    let rate = format!("{:.0}", 1000.0 / ms);
+                    let mut after = rate.chars().count() as u16 * 2 + 1;
+                    head.push(span(0, rate, Tone::Heading));
+                    if let Some(shown) = shown {
+                        let shown = format!("({shown:.0})");
+                        let width = shown.chars().count() as u16;
+                        head.push(span(after, shown, Tone::Rgb(GENERATED)));
+                        after += width + 1;
+                    }
+                    head.push(span(after, "FPS", Tone::Dim));
+                    head.push(right_c(format!("{ms:.1} ms"), Tone::Value));
+                }
+                None => {
+                    head.push(span(0, "-", Tone::Dim));
+                    head.push(span(3, "FPS", Tone::Dim));
+                }
+            }
+            rows.push(Row { band: Band::Head, spans: head });
+
+            // Row 2: Compact 2-row frame-time graph with 60/30 fps lines
+            {
+                let mut s: Vec<f32> = self.times.iter().copied().collect();
+                s.sort_by(f32::total_cmp);
+                let median = s.get(s.len() / 2).copied().unwrap_or(0.0);
+                let top = longest.max(1000.0 / 30.0) * 1.05;
+                let value_rgb = [146, 210, 255];
+                let hitch_rgb = [255, 108, 96];
+                let bars = self
+                    .times
+                    .iter()
+                    .map(|&ms| vec![((ms / top * 255.0).clamp(0.0, 255.0) as u8, if ms > 1.5 * median { hitch_rgb } else { value_rgb })])
+                    .collect();
+                let lines = [(60.0f32, "60"), (30.0, "30")]
+                    .into_iter()
+                    .filter(|(fps, _)| 1000.0 / fps < top)
+                    .map(|(fps, l)| (((1000.0 / fps) / top * 255.0) as u8, l.to_owned()))
+                    .collect();
+                rows.push(Row { band: Band::Graph { bars, rows: 2, lines }, spans: Vec::new() });
+            }
+
+            // Row 3: 1% low + P95 / P99
+            let mut minute: Vec<f32> = self.minute.iter().copied().collect();
+            minute.sort_by(f32::total_cmp);
+            if minute.len() >= LOWS_LEAST {
+                let k = ((minute.len() as f32 * 0.01).ceil() as usize).max(1);
+                let low_fps = 1000.0 / (minute[minute.len() - k..].iter().sum::<f32>() / k as f32).max(0.001);
+                let p95 = minute[((minute.len() - 1) as f32 * 0.95) as usize];
+                let p99 = minute[((minute.len() - 1) as f32 * 0.99) as usize];
+                rows.push(Row {
+                    band: Band::Plain,
+                    spans: vec![
+                        span(0, "1%", Tone::Dim),
+                        span(3, format!("{low_fps:.0}"), Tone::Value),
+                        span(8, "P95", Tone::Dim),
+                        span(12, format!("{p95:.1}"), Tone::Value),
+                        span(19, "P99", Tone::Dim),
+                        right_c(format!("{p99:.1}"), Tone::Value),
+                    ],
+                });
+            }
+
+            // Row 4: GPU % + VRAM GB
+            let busy = f32::from_bits(BUSY.load(Ordering::Relaxed));
+            let groups = crate::host::host().and_then(|h| h.video_memory_groups());
+            let mut sys_spans = Vec::new();
+            if !busy.is_nan() {
+                sys_spans.push(span(0, "GPU", Tone::Dim));
+                sys_spans.push(span(4, format!("{busy:.0}%"), Tone::Value));
+            }
+            if let Some(g) = groups {
+                let tone = if g[0][1] > g[0][0] { Tone::Fixed } else { Tone::Value };
+                sys_spans.push(right_c(format!("VRAM {:.1}/{:.0}G", gb(g[0][1]), gb(g[0][0])), tone));
+            }
+            if !sys_spans.is_empty() {
+                rows.push(Row { band: Band::Plain, spans: sys_spans });
+            }
+
+            // Row 5 (only when compiling shaders or DLSS 5 active)
+            let [_, _, making, waiting] = crate::pipeline::host_counts();
+            if waiting > 0 {
+                rows.push(Row {
+                    band: Band::Plain,
+                    spans: vec![
+                        span(0, "PSO", Tone::Dim),
+                        right_c(format!("{making} active / {} queued", waiting.saturating_sub(making)), Tone::Fixed),
+                    ],
+                });
+            }
+            Panel { columns: COMPACT_COLUMNS, rows }
+        }
+
         fn panel(&self) -> Panel {
             let each = crate::dlssfg::generated_each();
             let sl_per = crate::slfg::shown_per_frame();
