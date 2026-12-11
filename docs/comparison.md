@@ -44,7 +44,24 @@ Since that baseline (`967bad43`), `xbox-translator` has landed **six additional 
 
 ---
 
-## 2. Architecture & Feature Matrix
+## 2. Heavy `city_drive` Shootout: `xbox-translator` (`c62ef1a9`) vs. `skuza-oss/vodka` v0.5.5 (`8c65543`)
+
+Measured on our upgraded **600-tick, ~900 m elevated downtown streaming loop** (`36` vehicles + `28` peds, `75°` FOV, `am_thunder_storm`, peaks `20k–26k` draws, 4K DLSS Quality `2560x1440 → 3840x2160` preset M, FG **OFF**, Reflex **OFF**, RT + distant RT shadows **ON**, Ryzen 9 9950X3D2 + RTX 4090, warm shader caches):
+
+| Metric | `xbox-translator` (`c62ef1a9` / `3f21de67`) | `skuza-oss/vodka` v0.5.5 (`8c65543`) | `xbox-translator` Lead |
+|---|---:|---:|---|
+| **Avg FPS (600-tick wall-clock)** | **`43.04–43.10 fps`** (`~14.4 s`) | `37.1 fps` avg across 4× 5 s windows (`19.45 s` wall-clock = `30.84` tick-fps) | **`+16.1%` avg FPS (`-5.0 s` faster)** |
+| **P95 frame time** | **`28.28–28.51 ms`** | `64.1 ms` avg (`54.4 / 60.3 / 69.4 / 72.4 ms`) | **`-55.6%` lower P95** |
+| **P99 frame time (hitching)** | **`30.76–37.62 ms`** | `86.3 ms` avg (`65.5 / 84.5 / 93.3 / 101.7 ms`) | **`-56% to -64%` lower P99** |
+| **Frame-to-frame jitter (`change from one to the next`)** | **`0.3–0.4 ms` med / `1.8–8.0 ms` P95** | `11.6–15.2 ms` med / `41.5–63.2 ms` P95 | **`~30×` lower median jitter** |
+| **Worst hitch (`Max` during `city_drive`)** | **`45.7–52.8 ms`** (`0.0%–0.3% >= 50 ms`) | `86.1–194.0 ms` (every 5 s window spiked `86–194 ms`) | **`-60% to -75%` lower max hitch** |
+| **CPU `preparing`** | **`7.25–7.59 ms`** | `9.0 ms` (`7.0–11.2 ms`) | **`-18%` lower CPU prep** |
+
+*(Fairness note: `vodka` ran with official Microsoft Agility SDK `1.620.2` beside `vodka.exe`, warm shader cache, and verified `DLSS 2560x1440 → 3840x2160` + `host ray tracing: on`. Its `r2` run hit `0x887A0005` GPU device removed, likely because `nv-profile --mb 2048` is bound to `larp.exe` rather than `vodka.exe`; `r1` completed all 600 ticks cleanly.)*
+
+---
+
+## 3. Architecture & Feature Matrix
 
 | Capability | `xbox-translator` (This Fork) | `gamingwithhomie/larp` (Upstream) | `skuza-oss/vodka` | `Darner` |
 |---|---|---|---|---|

@@ -48,7 +48,19 @@ A **performance-first, evidence-driven fork** of [`gamingwithhomie/larp`](https:
 | **4K DLSS Performance** (`1088p → 4K`) | **Avg FPS** | **51.70 fps** | 48.24 fps | 30.87 fps | **`+7.2%` vs `larp`**, **`+67.5%` vs `Darner`** |
 | | **P95 / P99 (hitching)** | **27.75 / 37.44 ms** | 34.7 / 51.9 ms | 39.6 / 67.3 ms | **`-20.0%` P95 / `-27.9%` P99 vs `larp`**; **`-29.9%` P95 / `-44.4%` P99 vs `Darner`** |
 
-### Further Gains Landed Since That Baseline (`967bad43 → 3f21de67`)
+### Heavy `city_drive` Shootout (`xbox-translator` `c62ef1a9` vs. `skuza-oss/vodka` v0.5.5 `8c65543`)
+
+Matched 600-tick ~900 m downtown streaming loop (peaks `20k–26k` draws, 4K DLSS Quality `1440p → 4K`, FG OFF, Reflex OFF, RT ON, Ryzen 9 9950X3D2 + RTX 4090, warm caches):
+
+| Metric | `xbox-translator` (`c62ef1a9` / `3f21de67`) | `skuza-oss/vodka` v0.5.5 (`8c65543`) | `xbox-translator` Lead |
+|---|---:|---:|---|
+| **Avg FPS (600-tick wall-clock)** | **`43.04–43.10 fps`** (`~14.4 s`) | `37.1 fps` avg (`19.45 s` wall-clock) | **`+16.1%` avg FPS (`-5.0 s` faster)** |
+| **P95 frame time** | **`28.28–28.51 ms`** | `64.1 ms` avg (`54.4–72.4 ms`) | **`-55.6%` lower P95** |
+| **P99 frame time (hitching)** | **`30.76–37.62 ms`** | `86.3 ms` avg (`65.5–101.7 ms`) | **`-56% to -64%` lower P99** |
+| **Frame-to-frame jitter (`change med / P95`)** | **`0.3–0.4 ms` / `1.8–8.0 ms`** | `11.6–15.2 ms` / `41.5–63.2 ms` | **`~30×` lower median jitter** |
+| **Worst hitch (`Max`)** | **`45.7–52.8 ms`** (`0.0%–0.3% >= 50 ms`) | `86.1–194.0 ms` (every 5 s window) | **`-60% to -75%` lower max hitch** |
+
+### Further Gains Landed Since That Baseline (`967bad43 → c62ef1a9`)
 
 - **City Orbit (4K DLSS-Q, FG OFF, RT ON):** Heavy (`>= 4k` draws) **`42.67 → 46.8–47.1 fps` (`+10.1%`)**, heavy P95 **`34.7 → 26.57 ms` (`-8.1 ms`)**, `gpu_wait_ms` **`1.20–3.32 ms → 0.00 ms` (`-100%`)**, `1k–4k` gameplay **`> 61 fps`**.
 - **Heavy 600-Tick `city_drive` (~900 m downtown streaming, peaks `20k–26k` draws, 4K DLSS-Q, FG OFF, RT ON):** Overall **`40.63 → 43.10 fps`**, P95 **`32.08 → 28.28 ms`**, P99 **`30.76 ms`**, **`0.0% >= 50 ms`** — including **`+3.04 fps` (`+8.0%`)** on `4k–7k` draws and **`+3.71 fps` (`+10.6%`)** on `7k–10k` draws.
