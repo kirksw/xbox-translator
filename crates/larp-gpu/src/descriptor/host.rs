@@ -3490,6 +3490,21 @@ fn buffer_format_support(format: DXGI_FORMAT) -> Option<D3D12_FORMAT_SUPPORT1> {
 /// `width` bytes: the console lets a view reach past its buffer's end, the
 /// host refuses one (and the slot was left null: every read of it zero). A
 /// view with no element inside keeps its count (and is refused).
+/// Bytes a typed buffer view reaches past the last element the title gave
+/// it, within its host copy ([`elements_inside`] still bounds it there; owned
+/// copies are whole 64 KiB). The console does not stop a typed access at the
+/// view's last element (`CS_GenerateRayCoords` appends 80 x 46 ray-tile blocks
+/// to a 7200-entry R32 list).
+const VIEW_SLACK: u64 = 4096;
+
+/// `count` elements of `element` bytes, and [`VIEW_SLACK`] bytes more.
+fn with_slack(count: u32, element: u64) -> u32 {
+    if element == 0 || count == 0 {
+        return count;
+    }
+    count.saturating_add(u32::try_from(VIEW_SLACK / element).unwrap_or(0))
+}
+
 fn elements_inside(first: u64, count: u32, element: u64, width: u64) -> u32 {
     let room = (width / element.max(1)).saturating_sub(first);
     match u32::try_from(room) {
@@ -3817,6 +3832,9 @@ fn buffer_srv_on(
     }
     let width = on_grid.as_ref().map_or_else(|| shadow.host_shape().0, |g| g.1);
     let unit = if window.is_some() { 4 } else { element };
+    if window.is_none() {
+        buffer.NumElements = with_slack(buffer.NumElements, unit);
+    }
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
@@ -3951,6 +3969,9 @@ fn buffer_uav_on_copy(
     buffer.CounterOffsetInBytes = 0;
     let width = shadow.host_shape().0;
     let unit = if window.is_some() { 4 } else { element };
+    if window.is_none() {
+        buffer.NumElements = with_slack(buffer.NumElements, unit);
+    }
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;

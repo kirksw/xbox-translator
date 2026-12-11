@@ -1286,6 +1286,10 @@ pub struct Hooks {
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub first_person: Option<FirstPerson>,
+    /// The jump to where the title clamps the last frame's camera towards this
+    /// one when the turn exceeds ~330 deg/s. NOPed so fast turns keep accurate
+    /// motion vectors for DLSS/FG (`larpcity/larp #3362`).
+    pub turn_limit: Option<Load>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2011,6 +2015,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    // ja +326h becomes nops (fast mouse turns keep full motion vectors).
+    turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
 }];
 
 /// The title's first-person view, which no control of its reaches

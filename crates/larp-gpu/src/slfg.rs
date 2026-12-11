@@ -793,6 +793,25 @@ static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
+/// Where the picture is in a back buffer of `size`: the part `bars` (the
+/// window's aspect viewport) covers, or all of it where there are no bars.
+fn picture_in(bars: Option<windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT>, size: [u32; 2]) -> abi::Extent {
+    bars.map_or(abi::Extent::sized(size), |v| picture_extent(&v))
+}
+
+/// The back buffer's pixels a viewport covers (the pixels whose centres
+/// are inside it), as Streamline's extent.
+fn picture_extent(v: &windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT) -> abi::Extent {
+    let edge = |x: f32| (x - 0.5).ceil().max(0.0) as u32;
+    let (left, top) = (edge(v.TopLeftX), edge(v.TopLeftY));
+    abi::Extent {
+        top,
+        left,
+        width: edge(v.TopLeftX + v.Width).saturating_sub(left),
+        height: edge(v.TopLeftY + v.Height).saturating_sub(top),
+    }
+}
+
 /// Before the present of frame `frame` (its Reflex number) of a picture of
 /// `size` (the back buffer's): the frame's constants and tags, and frame
 /// generation switched as the layer's setting asks. Call only on a swap
@@ -835,9 +854,11 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         }
         let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
         let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
+        let picture = picture_in(crate::planes::aspect_viewport(size), size);
         let tags = [
             abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
             abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
+            abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::VALID_UNTIL_PRESENT, picture),
         ];
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
@@ -858,6 +879,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             depth_inverted = constants.depth_inverted,
             jitter = ?constants.jitter_offset,
             mvec_scale = ?constants.mvec_scale,
+            picture = ?picture,
             "Streamline: the first frame with depth and motion vectors tagged"
         );
         Some(used_camera)
@@ -865,7 +887,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let tagged = tagged_camera.is_some();
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
+        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_BACKBUFFER]
             .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };

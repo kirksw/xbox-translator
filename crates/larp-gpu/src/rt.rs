@@ -1350,6 +1350,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         });
         return None;
     };
+    list.note_rt_read();
     let pool = ready.copies.gpu;
     let found = title.and_then(|title| {
         let tops = TOPS_MAP.read().unwrap_or_else(|e| e.into_inner());
@@ -1987,6 +1988,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         count(hash, P_DROPPED);
         return false;
     }
+    list.note_rt_read();
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
     // A slot the title wrote with another view since is let go of here.
     let entries: Vec<(u64, u64)> = heap_slots()
@@ -2623,6 +2625,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         // Order any preceding reads/writes on `from_resource`, a distinct destination
         // AS `resource`, and the positions pool (when overwriting a reused destination
         // range via `copies.copy`) before the copy/dispatch.
+        l.note_rt_write();
         unsafe {
             let mut pre = [uav_barrier_for(&from_resource), uav_barrier_for(&from_resource), uav_barrier_for(&from_resource)];
             let mut count = 1;
@@ -3706,8 +3709,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 if updating && m.get(&job.dest).is_some_and(Structure::resized) {
                     C[C_UPDATE_RESIZED].fetch_add(1, Ordering::Relaxed);
                 }
-                let (compacted, updated) =
-                    if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
+                let (compacted, updated, prev_compactable) = if updating {
+                    let prev = m.get(&job.dest);
+                    (prev.and_then(|s| s.compacted.clone()), slot, prev.is_some_and(|s| s.compactable))
+                } else {
+                    (slot, None, false)
+                };
+                let stored_compactable = compactable_after_build(flags, updating, prev_compactable);
                 put(
                     m,
                     job.dest,
@@ -3721,7 +3729,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                         updatable: flags & 0x1 != 0,
                         holds,
                         range,
-                        compactable,
+                        compactable: stored_compactable,
                         compacted,
                         updated,
                     },
@@ -3822,6 +3830,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // SAFETY: an open list; the post-build buffer is new, in the common state.
     unsafe { l4.ResourceBarrier(&before) };
+    l.note_rt_write();
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
@@ -3860,6 +3869,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+
+/// Whether a structure stays eligible for `COMPACT` copies after a build or
+/// in-place update (`vodka #154` / `#66`): an update strips `ALLOW_COMPACTION`
+/// from its D3D12 call, but the structure keeps the compactability of the full
+/// build it stands on so later compaction copies are not refused as unflagged.
+fn compactable_after_build(flags: u32, updating: bool, prev_compactable: bool) -> bool {
+    flags & ALLOW_COMPACTION != 0 || (updating && prev_compactable)
+}
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
 /// made, and then the call's structures have no compacted size.

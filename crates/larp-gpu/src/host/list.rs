@@ -244,6 +244,8 @@ impl HostList {
         self.pass_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.rt_read.store(false, Ordering::Relaxed);
+        self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -285,6 +287,8 @@ impl HostList {
         *self.pass_state.get_mut() = false;
         self.pipelines.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.rt_read.get_mut() = false;
+        *self.rt_write.get_mut() = false;
         *self.repeat.get_mut() = 0;
         *self.hudless.get_mut() = 0;
         if let Some(c) = self.card_constants.get_mut().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -294,6 +298,20 @@ impl HostList {
         let scratch = self.scratch.get_mut().unwrap_or_else(|e| e.into_inner());
         (scratch.current, scratch.used) = (0, 0);
         give_chunks(std::mem::take(&mut scratch.chunks));
+    }
+
+    /// Notes that this list recorded a ray-tracing traversal read so cross-queue
+    /// submissions carrying RT structure/positions writes are ordered against it.
+    pub(crate) fn note_rt_read(&self) {
+        self.rt_read.store(true, Ordering::Relaxed);
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// Notes that this list recorded a ray-tracing structure/positions write so
+    /// cross-queue submissions carrying RT reads or writes are ordered against it.
+    pub(crate) fn note_rt_write(&self) {
+        self.rt_write.store(true, Ordering::Relaxed);
+        self.dirty.store(true, Ordering::Relaxed);
     }
 
     /// A command of the title's about to be recorded uses title texture
