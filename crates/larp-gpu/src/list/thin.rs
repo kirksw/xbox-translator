@@ -174,6 +174,35 @@ fn coalesce() -> bool {
     })
 }
 
+/// Whether contiguous single-chunk thin command lists submitted in the same
+/// `ExecuteCommandLists` call are fused onto one physical `HostList`
+/// (`LARP_HOSTLIST_FUSE`, default ON; disabled under `diagnostics`).
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn fuse_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::perf_flags::parse_bool(
+            std::env::var("LARP_HOSTLIST_FUSE").ok().as_deref(),
+            true,
+        );
+        if on {
+            tracing::info!("thin command lists: single-chunk HostList fusion enabled (LARP_HOSTLIST_FUSE=1)");
+        }
+        on
+    })
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn fuse_on() -> bool {
+    false
+}
+
+/// Bounds on a single fused `HostList` run so fusion collapses tiny/barrier
+/// lists without serializing heavy draw lists onto one worker.
+const MAX_FUSED_WORDS: usize = 4 * CHUNK;
+const MAX_FUSED_DRAWS: u32 = 64;
+const MAX_FUSED_LISTS: usize = 32;
+
 /// Per-title-list front end: holds the active [`Recording`] and the current
 /// word buffer not yet handed over to the workers.
 #[derive(Default)]
@@ -189,6 +218,17 @@ pub(super) struct Front {
     /// Offset in `words` where the most recent [`Self::put`] packet begins
     /// (for consecutive duplicate coalescing).
     last: Option<usize>,
+    /// Number of mid-recording chunks already handed off to `larp-thin` workers.
+    c_chunks: u32,
+    /// Number of draw/dispatch/indirect commands in this recording.
+    c_draws: u32,
+    /// Whether this recording contains cut ops (`OP_WRITE*`/`OP_WAIT_VALUE*`).
+    c_has_cut: bool,
+    /// Whether this recording contains `OP_EXTERNAL` closures.
+    c_has_ext: bool,
+    /// True when `close()` deferred `hand_over()` so `enqueue_submitted()` can
+    /// fuse this single-chunk recording with adjacent lists in the same ECL.
+    deferred_fuse: bool,
 }
 
 impl Drop for Front {
@@ -215,6 +255,7 @@ impl Front {
         free_untranslated_uploads(&self.words);
         self.words.clear();
         self.last = None;
+        self.deferred_fuse = false;
     }
 
     /// Starts a new recording with initial `pipeline`.
@@ -223,6 +264,11 @@ impl Front {
         self.recording = Some(Arc::new(Recording::new(kind)));
         self.closed = false;
         self.submitted = false;
+        self.c_chunks = 0;
+        self.c_draws = 0;
+        self.c_has_cut = false;
+        self.c_has_ext = false;
+        self.deferred_fuse = false;
         self.put(OP_RESET, &[pipeline as u64]);
     }
 
@@ -237,6 +283,15 @@ impl Front {
         self.last = Some(self.words.len());
         self.words.push(op | ((args.len() as u64) << 16));
         self.words.extend_from_slice(args);
+        if (OP_DRAW..=OP_DISPATCH_MESH_X).contains(&op) {
+            self.c_draws += 1;
+        } else if op == OP_EXECUTE_INDIRECT
+            || (OP_WRITE32..=OP_RESOLVE_QUERIES).contains(&op)
+            || op == OP_EXTERNAL
+            || (op == OP_TARGETS && crate::hudless::wanted())
+        {
+            self.c_has_cut = true;
+        }
         if self.words.len() >= CHUNK {
             self.hand_over();
         }
@@ -266,16 +321,21 @@ impl Front {
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | (len << 16);
+        if op == OP_TARGETS && crate::hudless::wanted() {
+            self.c_has_cut = true;
+        }
         if self.words.len() >= CHUNK {
             self.hand_over();
         }
     }
 
     fn hand_over(&mut self) {
+        self.deferred_fuse = false;
         let Some(recording) = &self.recording else { return };
         if self.words.is_empty() {
             return;
         }
+        self.c_chunks += 1;
         let fresh = take_words();
         let words = std::mem::replace(&mut self.words, fresh);
         self.last = None;
@@ -299,7 +359,17 @@ impl Front {
         self.upload_off = 0;
         self.put(OP_CLOSE, &[]);
         self.closed = true;
-        self.hand_over();
+        if fuse_on()
+            && self.c_chunks == 0
+            && !self.c_has_cut
+            && !self.c_has_ext
+            && self.recording.is_some()
+            && !self.words.is_empty()
+        {
+            self.deferred_fuse = true;
+        } else {
+            self.hand_over();
+        }
     }
 
     /// Bump-allocates `size` bytes aligned to `align` from a recycled 64 KiB
@@ -694,8 +764,36 @@ fn start() -> bool {
 /// Closes any unclosed thin lists in `lists`, marks them submitted, and
 /// returns their [`Recording`] handles without waiting for translation to
 /// finish (for the Phase 3B async submit thread).
+///
+/// When `LARP_HOSTLIST_FUSE=1`, contiguous deferred single-chunk lists of the
+/// same `kind` (no cuts, no `OP_EXTERNAL`) are fused zero-copy into one
+/// `Recording` (and therefore one physical `HostList`) using `OP_FUSED_NEXT`.
 pub(crate) fn enqueue_submitted(lists: &[This]) -> Vec<Arc<Recording>> {
+    struct FusedRun {
+        rec: Arc<Recording>,
+        kind: u32,
+        chunks: Vec<Vec<u64>>,
+        words: usize,
+        draws: u32,
+    }
+    fn flush_fused(run: Option<FusedRun>, out: &mut Vec<Arc<Recording>>) {
+        let Some(run) = run else { return };
+        let n = run.chunks.len() as u64;
+        let schedule = {
+            let mut inner = held(&run.rec.inner);
+            inner.chunks.extend(run.chunks);
+            inner.handed += n;
+            !std::mem::replace(&mut inner.scheduled, true)
+        };
+        if schedule {
+            held(&READY).push_back(run.rec.clone());
+            WORK.notify_one();
+        }
+        out.push(run.rec);
+    }
+
     let mut recordings = Vec::with_capacity(lists.len());
+    let mut active: Option<FusedRun> = None;
     for &l in lists {
         if l.is_null() {
             continue;
@@ -704,10 +802,79 @@ pub(crate) fn enqueue_submitted(lists: &[This]) -> Vec<Arc<Recording>> {
         let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
         front.close();
         front.submitted = true;
-        if let Some(rec) = front.recording.clone() {
-            recordings.push(rec);
+        if front.deferred_fuse {
+            front.deferred_fuse = false;
+            front.last = None;
+            let mut words = std::mem::replace(&mut front.words, take_words());
+            let complete = words.len() >= 3
+                && words[0] == (OP_RESET | (1 << 16))
+                && words.last() == Some(&OP_CLOSE);
+            let Some(rec) = front.recording.clone() else {
+                free_untranslated_uploads(&words);
+                give_back(vec![words]);
+                continue;
+            };
+            if !complete {
+                // Defensive fallback: never splice a partial stream.
+                flush_fused(active.take(), &mut recordings);
+                let schedule = {
+                    let mut inner = held(&rec.inner);
+                    inner.chunks.push_back(words);
+                    inner.handed += 1;
+                    !std::mem::replace(&mut inner.scheduled, true)
+                };
+                if schedule {
+                    held(&READY).push_back(rec.clone());
+                    WORK.notify_one();
+                }
+                recordings.push(rec);
+                continue;
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            if is_empty_reset_close(&words) && !crate::cardzones::on() {
+                give_back(vec![words]);
+                continue;
+            }
+            let can_append = active.as_ref().is_some_and(|r| {
+                r.kind == rec.kind
+                    && r.chunks.len() < MAX_FUSED_LISTS
+                    && r.words + words.len() <= MAX_FUSED_WORDS
+                    && r.draws.saturating_add(front.c_draws) <= MAX_FUSED_DRAWS
+            });
+            if can_append {
+                let run = active.as_mut().unwrap();
+                let prev = run.chunks.last_mut().unwrap();
+                debug_assert_eq!(prev.last(), Some(&OP_CLOSE));
+                if prev.last() == Some(&OP_CLOSE) {
+                    prev.pop();
+                    run.words -= 1;
+                }
+                debug_assert_eq!(words.first(), Some(&(OP_RESET | (1 << 16))));
+                words[0] = OP_FUSED_NEXT | (1 << 16);
+                run.words += words.len();
+                run.draws = run.draws.saturating_add(front.c_draws);
+                run.chunks.push(words);
+                front.recording = Some(run.rec.clone());
+            } else {
+                flush_fused(active.take(), &mut recordings);
+                let kind = rec.kind;
+                let wlen = words.len();
+                active = Some(FusedRun {
+                    rec,
+                    kind,
+                    chunks: vec![words],
+                    words: wlen,
+                    draws: front.c_draws,
+                });
+            }
+        } else {
+            flush_fused(active.take(), &mut recordings);
+            if let Some(rec) = front.recording.clone() {
+                recordings.push(rec);
+            }
         }
     }
+    flush_fused(active, &mut recordings);
     recordings
 }
 
@@ -861,6 +1028,7 @@ const OP_SYNC_CACHE: u64 = 51;
 const OP_SYNC_WAIT: u64 = 52;
 const OP_EXTERNAL: u64 = 53;
 const OP_UPLOAD_RANGE: u64 = 54;
+const OP_FUSED_NEXT: u64 = 55;
 
 /// Pure state-set opcodes where consecutive identical calls are idempotent.
 /// Table binds with a fresh transient-fill layout (`args[2] != 0`) and root
@@ -1522,6 +1690,10 @@ fn translate(list: This, stream: &[u64], abandoned: impl Fn() -> bool) -> bool {
                 let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
                 super::reset(list, allocator, w[0] as This);
             }
+            OP_FUSED_NEXT => {
+                #[cfg(not(feature = "diagnostics"))]
+                super::fused_next(list, w[0] as This);
+            }
             OP_CLOSE => {
                 super::close(list);
                 closed = true;
@@ -1887,6 +2059,7 @@ mod tests {
         f.put(OP_DRAW, &[3, 0]);
         f.put(OP_DRAW, &[3, 0]); // draws never coalesced
         f.close();
+        f.hand_over();
 
         let rec = f.recording.clone().unwrap();
         // Drain directly on this thread (no background worker needed in unit test).
@@ -1940,6 +2113,7 @@ mod tests {
         }
 
         f.close();
+        f.hand_over();
         assert!(f.upload_slab.is_none(), "close() releases Front's slab reference");
 
         let rec = f.recording.clone().unwrap();
@@ -2061,5 +2235,42 @@ mod tests {
         f.begin(0, std::ptr::null());
         assert!(!is_empty_reset_close(&f.words));
         f.leave();
+    }
+
+    #[test]
+    fn deferred_fuse_gates_partial_handoffs_and_cut_ops() {
+        // Normal single-chunk list defers hand_over until submission.
+        let mut f = Front::default();
+        f.begin(0, std::ptr::null());
+        f.put(OP_TOPOLOGY, &[4]);
+        f.close();
+        assert_eq!(f.deferred_fuse, fuse_on());
+        assert_eq!(f.c_chunks, 0);
+        f.leave();
+
+        // A mid-recording hand_over() (e.g. flush_and_back) must prevent deferred fusion.
+        f.begin(0, std::ptr::null());
+        f.put(OP_TOPOLOGY, &[4]);
+        let rec = f.recording.clone().unwrap();
+        f.hand_over();
+        assert_eq!(f.c_chunks, 1);
+        f.put(OP_DRAW, &[3, 0]);
+        f.close();
+        assert!(!f.deferred_fuse);
+        rec.run();
+        held(&READY).retain(|r| !Arc::ptr_eq(r, &rec));
+        f.leave();
+
+        // Cut / query / indirect ops must also prevent deferred fusion.
+        for op in [OP_WRITE32, OP_BEGIN_QUERY, OP_EXECUTE_INDIRECT] {
+            f.begin(0, std::ptr::null());
+            f.put(op, &[0, 0]);
+            let rec = f.recording.clone().unwrap();
+            f.close();
+            assert!(!f.deferred_fuse, "op {op} must not defer for fusion");
+            rec.run();
+            held(&READY).retain(|r| !Arc::ptr_eq(r, &rec));
+            f.leave();
+        }
     }
 }

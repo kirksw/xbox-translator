@@ -2980,6 +2980,99 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// Resets per-title-list logical state between two title command lists
+    /// fused onto the same physical [`HostList`] (`LARP_HOSTLIST_FUSE=1`),
+    /// while keeping all lifetime-bearing resources (`dynamic`, `held`, `live`,
+    /// `persistent`, `upload_blocks`, `table_scratch`, `scratch`, `kept_psos`)
+    /// alive until the fused `HostList` finishes on the GPU.
+    #[cfg(not(feature = "diagnostics"))]
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn reset_fused(&mut self, list: &HostList, pipeline: This) {
+        use crate::host::Reuse;
+        let was_targets = self.targets_set;
+        let was_blend = self.blend.is_some();
+        let was_stencil = self.stencil.is_some();
+        let was_depth_bounds = self.depth_bounds.is_some();
+
+        self.hud_radar_group = 0;
+        self.pipeline = pipeline as usize;
+        self.heaps = [0; 2];
+        self.graphics.reuse();
+        self.compute.reuse();
+        self.vertex = [VertexView::default(); 32];
+        self.index = IndexView::default();
+        self.targets.reuse();
+        self.depth = 0;
+        self.targets_key = 0;
+        self.depth_state = 0;
+        self.targets_noted = None;
+        self.topology = 0;
+        self.topology_set = false;
+        self.target_handles.reuse();
+        self.depth_handle = 0;
+        self.targets_set = false;
+        self.target_views.reuse();
+        self.depth_view = None;
+        self.viewports.reuse();
+        self.scissors.reuse();
+        self.hud_scissors.reuse();
+        self.blend = None;
+        self.stencil = None;
+        self.depth_bounds = None;
+        self.quad_mask = None;
+        self.quad_classed = None;
+        self.quad_bits = 0;
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps = [0; 2];
+        self.heap_tables = [(0, [0; 2], 0); 2];
+        self.sent.begin(false);
+        self.sent.begin(true);
+        self.root_uav_slots.reuse();
+        self.table_slots.iter_mut().flatten().for_each(SlotTable::forget);
+        self.memo.clear();
+        self.input_vertex = None;
+        self.input_index = None;
+        self.input_copies.reuse();
+        self.input_copies_need_used_by = false;
+        self.last_indirect_refresh = [None; 2];
+        self.last_indirect_shadow = [None, None];
+        self.has_bufobj_root = [false; 2];
+        self.bufobj_classified = [false; 2];
+        self.root_uploaded = false;
+        self.staged_here = None;
+        self.last_list_view = None;
+        self.dirty_roots = [!0; 2];
+        self.last_bind_epoch = [(0, 0, 0, 0, 0); 2];
+        self.root_uav_seq = 0;
+        self.last_bind_pso = [0; 2];
+        self.cached_uavs[0].reuse();
+        self.cached_uavs[1].reuse();
+        self.mode_pinned = false;
+        self.clean = false;
+
+        // Restore D3D12 fixed-function defaults if the previous fused title
+        // list or an internal depth-twin pass dirtied them, so state never
+        // leaks across fused lists.
+        let pass_dirty = list.pass_state_left();
+        if was_targets || pass_dirty {
+            // SAFETY: open direct host command list.
+            unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
+        }
+        if was_blend || pass_dirty {
+            // SAFETY: open direct host command list; D3D12 default blend factor is [1; 4].
+            unsafe { list.list.OMSetBlendFactor(Some(&[1.0, 1.0, 1.0, 1.0])) };
+        }
+        if was_stencil || pass_dirty {
+            // SAFETY: open direct host command list; D3D12 default stencil ref is 0.
+            unsafe { list.list.OMSetStencilRef(0) };
+        }
+        if was_depth_bounds || pass_dirty {
+            // SAFETY: open direct host command list; D3D12 default depth bounds are [0, 1].
+            unsafe { list.list7.OMSetDepthBounds(0.0, 1.0) };
+        }
+    }
+
     /// What dropping it and taking `State::default()` did, keeping the
     /// containers' capacity (`crate::host::Reuse`): the dynamic slots given
     /// back first, as [`Drop`] does, then each field in the order of its

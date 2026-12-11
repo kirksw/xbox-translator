@@ -1256,6 +1256,19 @@ pub(super) fn reset_empty(this: This) {
     }
 }
 
+/// Transitions a backing `List` to the next fused title command list
+/// (`LARP_HOSTLIST_FUSE=1`) without closing or reopening its [`HostList`].
+#[cfg(not(feature = "diagnostics"))]
+#[cfg_attr(test, allow(dead_code))]
+pub(super) fn fused_next(this: This, pipeline: This) {
+    // SAFETY: `this` is a backing `List` owned exclusively by the thin worker.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if let Some(host) = list.host.as_mut() {
+        host.own_back();
+        list.state.reset_fused(host, pipeline);
+    }
+}
+
 /// A resource barrier as titles pass it: type, flags, then a resource and
 /// either a subresource and two states (transition) or a second resource
 /// (aliasing). The same layout as the host's.

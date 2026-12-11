@@ -502,7 +502,7 @@ impl HostList {
 
     /// Before the close: every texture of the layer's own the list has out
     /// of its resting state goes back to it ([`HostList::own_use`]).
-    pub(super) fn own_back(&self) {
+    pub(crate) fn own_back(&self) {
         if crate::perf_flags::opt_list_reuse() && !self.has_away.swap(false, Ordering::Relaxed) {
             return;
         }
